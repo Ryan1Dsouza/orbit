@@ -1,0 +1,11 @@
+node_modules/
+target/
+dist/
+.turbo/
+.env*
+!.env.example
+*.sqlite*
+*.db
+*.log
+*.pem
+*.key
