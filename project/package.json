@@ -1,1 +1,17 @@
-{"name":"orbit-relay","version":"0.0.0","private":true}
+{
+  "name": "orbit-relay",
+  "version": "0.0.0",
+  "private": true,
+  "packageManager": "pnpm@11.25.0",
+  "scripts": {
+    "build": "turbo run build",
+    "test": "turbo run test",
+    "desktop": "pnpm --filter @relay/orchestrator build && pnpm --filter @relay/desktop exec tauri dev"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "prettier": "^3.10.3",
+    "turbo": "^2.11.17",
+    "typescript": "^7.1.2"
+  }
+}
