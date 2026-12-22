@@ -1,7 +1,9 @@
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CodeView } from "./CodeView";
+import { LiveTerminal } from "./LiveTerminal";
 import { OfflinePlan } from "./OfflinePlan";
+import { PlanReady } from "./PlanReady";
 import {
   errorText, words,
   type Employee, type PlanTask, type ProjectMessage, type ProjectPlan, type ProjectRun, type RunStatus, type TaskState, type WorkerCall,
@@ -52,6 +54,7 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const seq = useRef(0);
+  const board = useRef<HTMLDivElement>(null);
   const current = useRef(runId);
 
   const refresh = useCallback(async () => {
@@ -158,6 +161,17 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
       const base = d ?? structuredClone(run.plan!);
       return { ...base, tasks: base.tasks.map((t) => (t.id === id ? { ...t, ...patch } : t)) };
     });
+  const approve = () => void act(async () => {
+    await call("project.approve", draft ? { runId, plan: draft } : { runId });
+    setDraft(null);
+  });
+  /** What the run cannot continue without. */
+  const waiting = open.length > 0 ? "answer the question below"
+    : proposing ? "your plan is ready, approve it to start building"
+    : run.status === "awaiting_merge_approval" ? "the work is ready, check it and approve the merge"
+    : run.status === "awaiting_offline_plan" ? "add an offline plan"
+    : run.status === "needs_attention" ? "the team is stuck, see the message above"
+    : null;
   const removeTask = (id: string) =>
     setDraft((d) => {
       const base = d ?? structuredClone(run.plan!);
@@ -190,11 +204,13 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
         ))}
       </div>
 
-      <div className={`notice ${RUN_NOTICE[run.status] ?? ""}`} role="status">
+      {proposing && plan && <PlanReady plan={plan} edited={draft !== null} degraded={run.planSource === "degraded"} busy={busy} modelName={(id) => modelOf(id)?.name ?? "Relay picks the model"} onApprove={approve} onDetails={() => board.current?.scrollIntoView({ block: "start" })} />}
+      {(!proposing || run.planSource === "degraded") && <div className={`notice ${RUN_NOTICE[run.status] ?? ""}`} role="status">
         <strong className="sentence">{words(run.status)}.</strong> {run.summary}
         {run.planSource === "degraded" && <div><strong>This is not a real plan.</strong> {run.planNotes[0]}</div>}
-      </div>
+      </div>}
       {error && <div className="notice notice-err" role="alert">{error}</div>}
+      <LiveTerminal messages={messages} activity={isWorking(run.status) ? crew.filter((c) => c.active).map((c) => `${c.models.map((m) => m.name).join(", ") || "Relay"}: ${c.doing.toLowerCase()}`).join("; ") || "Relay: checking the work" : null} waiting={waiting} />
 
       {open.map((q) => (
         <form key={q.id} className="notice notice-warn" onSubmit={(e) => {
@@ -211,7 +227,7 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
 
       {plan && (
         <>
-          <div className="run-board">
+          <div className="run-board" ref={board}>
             <ul className="run-lanes" aria-label="Tasks">
               {plan.tasks.map((t) => {
                 const st = run.tasks[t.id];
@@ -280,10 +296,7 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
 
       {proposing && (
         <div className="run-row">
-          <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void act(async () => {
-            await call("project.approve", draft ? { runId, plan: draft } : { runId });
-            setDraft(null);
-          })}>{draft ? "Approve edited plan" : "Approve plan and start"}</button>
+          <button type="button" className="btn btn-primary" disabled={busy} onClick={approve}>{draft ? "Approve edited plan" : "Approve plan and start"}</button>
           {draft && <button type="button" className="btn" onClick={() => setDraft(null)}>Undo edits</button>}
         </div>
       )}

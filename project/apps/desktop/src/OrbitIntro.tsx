@@ -239,7 +239,7 @@ export function OrbitIntro({ onComplete }: OrbitIntroProps) {
       className={`oi-overlay ${exiting ? "oi-exit" : ""}`}
       role="dialog"
       aria-modal="true"
-      aria-label="Orbit intro animation"
+      aria-label="Relay intro animation"
     >
       {/* Warm twilight stars */}
       <div className="oi-stars" aria-hidden="true">
@@ -292,7 +292,7 @@ export function OrbitIntro({ onComplete }: OrbitIntroProps) {
         </div>
 
         <div className="oi-title-wrap">
-          <h1 className="oi-title">Orbit</h1>
+          <h1 className="oi-title">Relay</h1>
           <p className="oi-sub">Hire an AI team to build your project</p>
         </div>
       </div>

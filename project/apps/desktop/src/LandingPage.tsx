@@ -52,8 +52,8 @@ export function LandingPage({ onOpenWorkspace, onReplayIntro, theme, onToggleThe
     <div className="ld">
       <header className="ld-header">
         <button type="button" className="brand" onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}>
-          <span className="brand-mark">O</span>
-          <span>Orbit</span>
+          <span className="brand-mark">R</span>
+          <span>Relay</span>
         </button>
         <nav aria-label="Landing">
           <a href="#team">Your team</a>
@@ -135,7 +135,7 @@ export function LandingPage({ onOpenWorkspace, onReplayIntro, theme, onToggleThe
       </main>
 
       <footer className="ld-footer">
-        <span>Orbit Relay</span>
+        <span>Relay</span>
         {onReplayIntro && <button type="button" className="link-btn" onClick={onReplayIntro}>Replay intro</button>}
       </footer>
     </div>

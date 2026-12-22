@@ -1,0 +1,53 @@
+import { useEffect, useRef, useState } from "react";
+import { words, type ProjectMessage } from "./projectTypes";
+
+type Stage = "plan" | "build" | "test" | "review" | "you" | "problem" | "merge";
+const LABEL: Record<Stage, string> = { plan: "PLAN", build: "BUILD", test: "TEST", review: "REVIEW", you: "YOU", problem: "ISSUE", merge: "MERGE" };
+
+function stageOf(m: ProjectMessage): Stage {
+  const t = m.type;
+  if (t === "RUN_MERGED") return "merge";
+  if (/^(BLOCKER_|HUMAN_|UNAUTHORIZED_|WORKER_FAILED|RUN_FAILED|BRAIN_UNAVAILABLE)/.test(t)) return "problem";
+  if (t === "TESTS_RUN" || t === "LAUNCH_CHECKED" || t === "REPAIR_REQUESTED") return "test";
+  if (t.startsWith("REVIEW_")) return "review";
+  if (m.sender === "user") return "you";
+  if (/^(PLAN|CONTRACT|DECISION_|REQUIREMENT_)/.test(t)) return "plan";
+  return "build";
+}
+
+/** Read-only live view of the recorded run messages. It follows new lines until the reader scrolls up. */
+export function LiveTerminal({ messages, activity, waiting }: { messages: readonly ProjectMessage[]; activity: string | null; waiting: string | null }) {
+  const box = useRef<HTMLDivElement>(null);
+  const [follow, setFollow] = useState(true);
+  useEffect(() => {
+    if (follow && box.current) box.current.scrollTop = box.current.scrollHeight;
+  }, [messages, activity, waiting, follow]);
+
+  return (
+    <div className="live-term">
+      <div className="live-term-head">
+        <span className={`dot ${waiting ? "dot-amber" : activity ? "dot-green" : ""}`} />
+        <strong>Live activity</strong>
+        <span>{waiting ? "waiting for you" : activity ? "working" : "idle"}</span>
+        {!follow && <button type="button" onClick={() => setFollow(true)}>Jump to latest</button>}
+      </div>
+      <div ref={box} className="live-term-body" role="log" aria-label="Live team activity" tabIndex={0} onScroll={(e) => {
+        const el = e.currentTarget;
+        setFollow(el.scrollHeight - el.scrollTop - el.clientHeight < 24);
+      }}>
+        {messages.slice(-200).map((m) => {
+          const stage = stageOf(m);
+          return (
+            <div key={m.seq} className="live-term-line">
+              <time>{new Date(m.createdAt).toLocaleTimeString([], { hour12: false })}</time>
+              <b className={`lt-${stage}`}>{LABEL[stage]}</b>
+              <span><em>{m.sender}{m.taskId && m.taskId !== m.sender ? ` [${m.taskId}]` : ""}</em> {words(m.type)}: {m.body.replace(/\s+/g, " ").slice(0, 260)}</span>
+            </div>
+          );
+        })}
+        {activity && <div className="live-term-now">{activity}<i aria-hidden="true" /></div>}
+        {waiting && <div className="live-term-now lt-test">Waiting for you: {waiting}<i aria-hidden="true" /></div>}
+      </div>
+    </div>
+  );
+}
