@@ -4,7 +4,8 @@ import path from "node:path";
 import { z } from "zod";
 import { Brain, MAX_ANSWER_SECONDS, routeId, type ModelCall, type ModelRoute } from "./brain.js";
 import { EmployeeRegistry, type HealthProbe } from "./employees.js";
-import type { ExternalCliRunner } from "./externalCliRunner.js";
+import { discoverAgents } from "./discovery.js";
+import { cliStatus, type ExternalCliRunner } from "./externalCliRunner.js";
 import { classifyFailure } from "./failures.js";
 import { DEFAULT_OLLAMA_BASE_URL, PREFERRED_OLLAMA_MODEL, probeOllama, type FetchLike } from "./ollama.js";
 import type { OpenCodeRunner } from "./opencode.js";
@@ -288,6 +289,10 @@ export function createProjectServices(o: ProjectServicesOptions) {
       return runner.merge(q.runId);
     },
     "employees.list": async () => ({ employees: await registry.list(), settings: registry.settings() }),
+    "employees.cliStatus": async () => {
+      const [codex, claude] = await Promise.all([cliStatus("codex"), cliStatus("claude-code")]);
+      return { codex, "claude-code": claude };
+    },
     "employees.save": (p) => registry.save(z.object({ employee: z.unknown() }).parse(p).employee),
     "employees.remove": (p) => ({ removed: registry.remove(z.object({ id: str }).parse(p).id) }),
     "employees.settings": (p) =>
@@ -307,7 +312,9 @@ export function createProjectServices(o: ProjectServicesOptions) {
       // Lists models only; it sends no prompt. Paid OpenCode models are never offered.
       const oc = (await o.opencodeRunner.probeProviders()).providers.find((p) => p.id === "opencode");
       if (oc?.models.length) found.push(...oc.models.map((m) => ({ provider: "opencode", modelId: m.id, local: false })));
-      else notes.push("OpenCode reported no free models.");
+      else notes.push(discoverAgents().agents.some((a) => a.id === "opencode" && a.cliStatus === "detected")
+        ? "OpenCode reported no free models."
+        : "For free cloud models, install OpenCode with: npm install -g opencode-ai. Then press Find models again.");
       try {
         found.push(...(await listCustomModels()).map((modelId) => ({ provider: "custom-openai", modelId, local: false })));
       } catch (err) {

@@ -13,10 +13,10 @@ describe("Stage 3 structured CLI adapters & restart session reconciliation", () 
     if (ocArgv.ok) expect(ocArgv.argv).toContain("--standalone");
     const cxArgv = buildStructuredCliArgv("codex", { modelId: "codex-exec" });
     expect(cxArgv.ok).toBe(true);
-    if (cxArgv.ok) expect(cxArgv.argv).toContain("read-only");
+    if (cxArgv.ok) expect(cxArgv.argv).toEqual(["exec", "--json", "--sandbox", "read-only", "--skip-git-repo-check"]);
     const ccArgv = buildStructuredCliArgv("claude-code", { modelId: "sonnet" });
     expect(ccArgv.ok).toBe(true);
-    if (ccArgv.ok) expect(ccArgv.argv).toContain("plan");
+    if (ccArgv.ok) expect(ccArgv.argv).toEqual(["-p", "--verbose", "--output-format", "stream-json", "--permission-mode", "plan", "--model", "sonnet"]);
 
     const now = Date.now();
     const cat = buildCliAdapterCatalog({

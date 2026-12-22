@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState } from "react";
 import { KEY_PAGES, ProviderKey } from "./ProviderKey";
+import { hasSetup, ToolSetup } from "./ToolSetup";
 import { errorText, words, type BrainHealth, type BrainSettings, type BrainStatus, type Employee, type KeyStatus, type TeamSettings, type WorkerCall } from "./projectTypes";
 
 const TONE: Record<string, string> = { available: "badge-ok", working: "badge-ok", unverified: "badge-warn", rate_limited: "badge-warn", cooling_down: "badge-warn", needs_paid_approval: "badge-warn", unavailable: "badge-err" };
+const STATE_LABEL: Record<string, string> = { disabled: "Off", human_assisted: "You run this" };
 const COST = { local: "on this computer", free_tier: "cloud, may have limits", paid: "may cost money" };
 
 /** Menu choice that opens Settings instead of choosing a model. */
@@ -192,14 +194,14 @@ export function EmployeesPanel({ call, inTauri, onAddEndpoint }: { call: WorkerC
           <li key={e.id}>
             <div className="run-row">
               <label><input type="checkbox" checked={e.enabled} disabled={busy !== null || e.connection === "human_assisted"} onChange={(ev) => void save(e, { enabled: ev.target.checked })} /> <strong>{e.label}</strong></label>
-              <span className={`badge ${TONE[e.state] ?? ""}`}>{e.state === "available" && keys[e.provider]?.verified ? "Connected" : e.state === "unavailable" && KEY_PAGES[e.provider] && !keys[e.provider]?.configured ? "Not connected" : words(e.state)}</span>
+              <span className={`badge ${TONE[e.state] ?? ""}`}>{e.state === "available" && keys[e.provider]?.verified ? "Connected" : e.state === "unavailable" && KEY_PAGES[e.provider] && !keys[e.provider]?.configured ? "Not connected" : STATE_LABEL[e.state] ?? words(e.state)}</span>
               <span className="hint">{e.modelId}, {COST[e.cost]}</span>
             </div>
             <div className="hint">
               {e.record.passed + e.record.failed === 0 ? "No results yet, so its ability is unknown." : `${e.record.passed} passed, ${e.record.failed} failed Relay's checks.`}
               {e.record.averageLatencyMs !== null && ` About ${Math.round(e.record.averageLatencyMs / 1000)} s per accepted task.`}
               {e.record.recentFailures[0] && ` Last failure: ${words(e.record.recentFailures[0].kind)}.`}
-              {e.currentTask && ` Working on ${e.currentTask}.`} {e.detail}
+              {e.currentTask && ` Working on ${e.currentTask}.`} {e.state !== "disabled" && e.detail}
             </div>
             {KEY_PAGES[e.provider] && keys[e.provider] && (
               <ProviderKey provider={e.provider} status={keys[e.provider]!} inTauri={inTauri} call={call} onChanged={async (connected) => {
@@ -207,6 +209,7 @@ export function EmployeesPanel({ call, inTauri, onAddEndpoint }: { call: WorkerC
                 else await load();
               }} />
             )}
+            {hasSetup(e) && <ToolSetup employee={e} allowPaid={settings.allowPaid} inTauri={inTauri} call={call} onTurnOn={() => save(e, { enabled: true })} />}
             {e.connection === "autonomous" && (
               <details>
                 <summary>Roles and options</summary>

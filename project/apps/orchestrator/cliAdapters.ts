@@ -55,13 +55,15 @@ export function buildStructuredCliArgv(
   if (adapterId === "codex") {
     return {
       ok: true,
-      argv: ["exec", "--json", "--sandbox", "read-only", "--model", options.modelId],
+      // "codex-exec" is Relay's name for "the model set in Codex itself". Relay also uses folders without Git for its tests.
+      argv: ["exec", "--json", "--sandbox", "read-only", "--skip-git-repo-check", ...(options.modelId === "codex-exec" ? [] : ["--model", options.modelId])],
       mode: "jsonl_cli",
     };
   }
   return {
     ok: true,
-    argv: ["-p", "--output-format", "stream-json", "--permission-mode", "plan", "--model", options.modelId],
+    // Claude Code refuses stream-json in print mode without --verbose.
+    argv: ["-p", "--verbose", "--output-format", "stream-json", "--permission-mode", "plan", "--model", options.modelId],
     mode: "stream_json_cli",
   };
 }

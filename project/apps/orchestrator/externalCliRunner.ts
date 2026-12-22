@@ -1,7 +1,8 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { buildStructuredCliArgv } from "./cliAdapters.js";
 import { discoverAgents, resolveOfficialCliLaunch } from "./discovery.js";
 import type { OpenCodeRunner } from "./opencode.js";
 import { redactSecrets } from "./redact.js";
@@ -134,7 +135,8 @@ function parseJsonlChunk(provider: ExternalCliProvider, rawLine: string): string
     const obj = JSON.parse(trimmed) as Record<string, unknown>;
     if (provider === "codex") {
       // `codex exec --json` emits item.completed / message / delta style JSONL objects.
-      const item = obj.item as { text?: unknown; content?: Array<{ text?: unknown }> } | undefined;
+      const item = obj.item as { type?: unknown; text?: unknown; content?: Array<{ text?: unknown }> } | undefined;
+      if (item?.type === "reasoning") return "";
       if (typeof item?.text === "string") return item.text;
       if (Array.isArray(item?.content)) {
         return item.content.map((c) => (typeof c?.text === "string" ? c.text : "")).join("");
@@ -145,7 +147,8 @@ function parseJsonlChunk(provider: ExternalCliProvider, rawLine: string): string
     }
     if (provider === "claude-code") {
       // `claude -p --output-format stream-json` emits assistant/result JSONL objects.
-      if (typeof obj.result === "string") return obj.result;
+      // The final "result" repeats the last message, so the run takes it instead of adding it (see finalResult).
+      if (typeof obj.result === "string") return "";
       const msg = obj.message as { content?: Array<{ text?: unknown }> } | undefined;
       if (Array.isArray(msg?.content)) {
         return msg.content.map((c) => (typeof c?.text === "string" ? c.text : "")).join("");
@@ -157,6 +160,35 @@ function parseJsonlChunk(provider: ExternalCliProvider, rawLine: string): string
   } catch {
     return trimmed;
   }
+}
+
+/** Claude Code ends with one line holding its complete answer. */
+function finalResult(provider: ExternalCliProvider, rawLine: string): string | null {
+  if (provider !== "claude-code" || !rawLine.includes('"result"')) return null;
+  try {
+    const obj = JSON.parse(rawLine) as { result?: unknown };
+    return typeof obj.result === "string" && obj.result.trim() ? obj.result : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface CliStatus { installed: boolean; /** Null when the tool did not say. */ signedIn: boolean | null }
+
+/** Asks the tool itself whether someone is signed in. Sends no prompt and reads no credentials. */
+export async function cliStatus(provider: "codex" | "claude-code"): Promise<CliStatus> {
+  const agentId = provider === "codex" ? "codex" : "claude-cli";
+  const launch = resolveOfficialCliLaunch(agentId, discoverAgents().agents.find((a) => a.id === agentId)?.executablePath ?? null);
+  if (!launch.command) return { installed: false, signedIn: null };
+  const { command, prefixArgs } = launch;
+  return new Promise((resolve) => {
+    execFile(command, [...prefixArgs, ...(provider === "codex" ? ["login", "status"] : ["auth", "status"])],
+      { env: buildSafeCliEnv(), windowsHide: true, timeout: 15_000 }, (err, stdout, stderr) => {
+        const said = /"loggedIn"\s*:\s*(true|false)/.exec(stdout)?.[1];
+        const signedIn = said ? said === "true" : /not logged in/i.test(stdout + stderr) ? false : provider === "codex" && !err ? true : null;
+        resolve({ installed: true, signedIn });
+      });
+  });
 }
 
 function extractSimpleProposedFiles(output: string): Array<{ relPath: string; newContent: string }> {
@@ -431,11 +463,16 @@ export class ExternalCliRunner {
               : `Found ${launch.shimPath} shim, but could not resolve official binary/JS entrypoint safely without shell execution.`,
         });
       }
+      const built = buildStructuredCliArgv(req.provider === "codex" ? "codex" : "claude-code", { modelId: req.modelId });
+      if (!built.ok) {
+        return recordAndReturn({
+          status: "failed", provider: req.provider, modelId: req.modelId, role: req.role, executionSource: "not_spawned",
+          spawned: false, pinned, resolvedCommand: launch.shimPath, output: "", proposedFiles: [], error: built.reason,
+        });
+      }
       command = launch.command;
-      args =
-        req.provider === "codex"
-          ? [...launch.prefixArgs, "exec", "--json", "--sandbox", "read-only", "--model", req.modelId, redactSecrets(req.prompt)]
-          : [...launch.prefixArgs, "-p", "--output-format", "stream-json", "--permission-mode", "plan", "--model", req.modelId, redactSecrets(req.prompt)];
+      // The prompt goes through stdin: Windows limits a command line to about 32,000 characters.
+      args = [...launch.prefixArgs, ...built.argv, ...(req.provider === "codex" ? ["-"] : [])];
     }
 
     const timeoutMs = Math.min(Math.max(req.timeoutMs ?? 60_000, 1_500), 120_000);
@@ -443,11 +480,14 @@ export class ExternalCliRunner {
     try {
       child = spawn(command, args, {
         cwd: wtCheck.canonical,
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [executionSource === "live_cli" ? "pipe" : "ignore", "pipe", "pipe"],
         windowsHide: true,
         shell: false,
         env: buildSafeCliEnv(),
       });
+      // A tool that exits early closes the pipe. Its exit code tells the story.
+      child.stdin?.on("error", () => { });
+      child.stdin?.end(redactSecrets(req.prompt));
     } catch (err) {
       return recordAndReturn({
         status: "failed",
@@ -471,6 +511,11 @@ export class ExternalCliRunner {
     const rl = readline.createInterface({ input: child.stdout! });
 
     rl.on("line", (line) => {
+      const whole = finalResult(req.provider, line);
+      if (whole !== null) {
+        outputBuf = redactSecrets(whole).slice(-64_000);
+        return;
+      }
       const piece = redactSecrets(parseJsonlChunk(req.provider, line));
       if (!piece) return;
       outputBuf += piece;

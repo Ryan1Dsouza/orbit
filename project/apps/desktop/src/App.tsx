@@ -2921,7 +2921,7 @@ export function App() {
                   <button type="button" className="btn" disabled={!inTauri} onClick={() => void handleCreateSyntheticReviewShare()}>
                     Try with an example
                   </button>
-                  {reviewShares.slice(0, 4).map((sh) => (
+                  {reviewShares.filter((s) => s.status !== "revoked").slice(0, 4).map((sh) => (
                     <div key={sh.id} className="kv-row" style={{ padding: "6px 0" }}>
                       <div style={{ minWidth: 0 }}>
                         <div className="kv-key" style={{ fontSize: 12 }}>{sh.title}</div>
@@ -2980,7 +2980,7 @@ export function App() {
                       Try with an example
                     </button>
                   </div>
-                  {ideShares.slice(0, 3).map((s) => (
+                  {ideShares.filter((s) => s.status !== "revoked").slice(0, 3).map((s) => (
                     <div key={s.id} className="kv-row" style={{ padding: "5px 0" }}>
                       <div style={{ minWidth: 0 }}>
                         <div className="kv-key" style={{ fontSize: 12 }}>{s.title}</div>
@@ -2989,7 +2989,7 @@ export function App() {
                       <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
                         <span className={`badge ${s.status === "pending" ? "badge-warn" : s.status === "proposal_received" ? "badge-ok" : "badge-err"}`}>{s.status}</span>
                         {s.status === "pending" && (
-                          <button type="button" className="btn btn-ghost" onClick={() => void workerCall("ide.share.revoke", { shareId: s.id, projectRoot: s.projectRoot }).then(() => refreshIdeMcp())}>
+                          <button type="button" className="btn btn-ghost" onClick={() => void workerCall("ide.share.revoke", { shareId: s.id, projectRoot: s.projectRoot }).then(() => refreshIdeMcp()).catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)))}>
                             Revoke
                           </button>
                         )}

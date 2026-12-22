@@ -799,7 +799,7 @@ impl WorkerManager {
             | "brain.get"
             | "brain.save" => Duration::from_secs(10),
             // These return once work has been handed to the background; progress arrives as events.
-            "project.start" | "project.approve" | "project.resume" | "project.merge" | "project.planRequest" | "project.importPlan" | "employees.list" | "brain.health" => {
+            "project.start" | "project.approve" | "project.resume" | "project.merge" | "project.planRequest" | "project.importPlan" | "employees.list" | "employees.cliStatus" | "brain.health" => {
                 Duration::from_secs(45)
             }
             // Runs the same OpenCode probe as providers.probe.
