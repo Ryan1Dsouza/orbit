@@ -9,6 +9,7 @@ import {
 } from "./connectors.js";
 import { probeAntigravityAcp } from "./acpAdapter.js";
 import { AcpClientManager } from "./acpClient.js";
+import { openClaudeReviewChat } from "./claudeDesktop.js";
 import { IdeAutoRunner } from "./ideAutoRun.js";
 import { buildAdapterMatrix } from "./adapters.js";
 import { buildCliAdapterCatalog } from "./cliAdapters.js";
@@ -1261,19 +1262,18 @@ export function createWorkerHandler(options: WorkerHandlerOptions = {}) {
             pendingSideEffect: false,
           });
         }
-        return successResponse(
-          req.id,
-          store.createReviewShare({
-            taskId,
-            workflowId,
-            projectRoot,
-            title,
-            revisionHash,
-            diffText,
-            contextSummary,
-            sharedBy: "human",
-          }),
-        );
+        const shared = store.createReviewShare({
+          taskId,
+          workflowId,
+          projectRoot,
+          title,
+          revisionHash,
+          diffText,
+          contextSummary,
+          sharedBy: "human",
+        });
+        const claudeOpened = shared.ok && p.openClaude === true && openClaudeReviewChat();
+        return successResponse(req.id, { ...shared, claudeOpened });
       }
 
       case "review.share.list": {

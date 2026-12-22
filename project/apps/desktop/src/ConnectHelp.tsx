@@ -5,7 +5,7 @@ const GUIDES = {
     copy: "Copy least-privilege reviewer config",
     add: "In Claude Desktop, open Settings, Developer, Edit Config. Add the relay-reviewer entry next to any tools already there, and save.",
     load: "Fully quit Claude Desktop from its icon near the clock, then open it again.",
-    prompt: "Use the relay-reviewer tools to list pending Relay reviews, review the change, and submit your findings.",
+    prompt: "Use the relay-reviewer tools to list pending Relay reviews, review the newest one, and submit your findings.",
   },
   editor: {
     app: "Antigravity",
@@ -32,7 +32,7 @@ export function ConnectHelp({ kind, copied, onCopy, onOpenTeam }: { kind: keyof 
       <strong>Test it</strong>
       <ol>
         <li>Click "Try with an example" here.</li>
-        <li>Send this in a new {g.app} chat, and allow {g.tool} if it asks:
+        <li>{kind === "claude" ? "Claude Desktop opens with this message ready. Press Send" : `Send this in a new ${g.app} chat`}, and allow {g.tool} if it asks:
           <code>{g.prompt}</code>
           <button type="button" className="btn" onClick={() => onCopy(g.prompt)}>{copied ? "Copied" : "Copy message"}</button>
         </li>

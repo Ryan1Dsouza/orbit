@@ -512,6 +512,7 @@ export function App() {
         title: runResult.goal.slice(0, 120),
         revisionHash: runResult.patchPreview.patchId,
         diffText,
+        openClaude: true,
         contextSummary: `Goal: ${runResult.goal.slice(0, 400)} (bounded redacted snapshot)`,
       });
       if (!res.ok) {
@@ -530,6 +531,7 @@ export function App() {
     try {
       const res = await workerCall<{ ok: boolean; error?: string }>("review.share.create", {
         syntheticDemo: true,
+        openClaude: true,
         projectRoot: activeProject?.rootPath ?? undefined,
       });
       if (!res.ok) {
@@ -2923,7 +2925,7 @@ export function App() {
                     <div>
                       <strong style={{ fontSize: 13 }}>Second opinion from Claude Desktop</strong>
                       <div className="hint" style={{ fontSize: 11.5 }}>
-                        {reviewShares.filter((s) => s.status === "pending").length} waiting, {reviewFindings.length} received. Claude Desktop reads a change you share and comments on it. It cannot edit files.
+                        {reviewShares.filter((s) => s.status === "pending").length} waiting, {reviewFindings.length} received. Sharing opens Claude Desktop with the message ready: press Send there, then Refresh here. It only comments and cannot edit files.
                       </div>
                     </div>
                     <div style={{ display: "flex", gap: 4 }}>
