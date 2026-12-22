@@ -1545,7 +1545,7 @@ export function createWorkerHandler(options: WorkerHandlerOptions = {}) {
     }
 
     try {
-      if (/^(?:project|employees|brain)\./.test(parsed.method)) {
+      if (/^(?:project|employees|brain|keys)\./.test(parsed.method)) {
         const services = getProjectServices();
         if (services.handles(parsed.method)) {
           return successResponse(parsed.id, await services.handle(parsed.method, parsed.params));

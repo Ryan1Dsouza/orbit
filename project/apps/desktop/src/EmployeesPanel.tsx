@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { errorText, words, type BrainHealth, type BrainSettings, type BrainStatus, type Employee, type TeamSettings, type WorkerCall } from "./projectTypes";
+import { KEY_PAGES, ProviderKey } from "./ProviderKey";
+import { errorText, words, type BrainHealth, type BrainSettings, type BrainStatus, type Employee, type KeyStatus, type TeamSettings, type WorkerCall } from "./projectTypes";
 
 const TONE: Record<string, string> = { available: "badge-ok", working: "badge-ok", unverified: "badge-warn", rate_limited: "badge-warn", cooling_down: "badge-warn", needs_paid_approval: "badge-warn", unavailable: "badge-err" };
 const COST = { local: "on this computer", free_tier: "cloud, may have limits", paid: "may cost money" };
@@ -13,24 +14,27 @@ const BUILT_IN = new Set(["architect", "frontend", "backend", "database", "gener
 const buildRoles = (s: TeamSettings) => s.roles.map((r) => r.id).filter((r) => r !== "reviewer");
 
 /** Who works for Relay, what has been observed about them, and which model plans. */
-export function EmployeesPanel({ call, onAddEndpoint }: { call: WorkerCall; onAddEndpoint: () => void }) {
+export function EmployeesPanel({ call, inTauri, onAddEndpoint }: { call: WorkerCall; inTauri: boolean; onAddEndpoint: () => void }) {
   const [employees, setEmployees] = useState<Employee[] | null>(null);
   const [settings, setSettings] = useState<TeamSettings | null>(null);
   const [brain, setBrain] = useState<BrainSettings | null>(null);
   const [routes, setRoutes] = useState<{ order: string[]; status: BrainStatus | null }>({ order: [], status: null });
+  const [keys, setKeys] = useState<Record<string, KeyStatus>>({});
   const [newRole, setNewRole] = useState({ label: "", brief: "" });
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
 
   const load = useCallback(async () => {
-    const [team, b] = await Promise.all([
+    const [team, b, k] = await Promise.all([
       call<{ employees: Employee[]; settings: TeamSettings }>("employees.list"),
       call<{ settings: BrainSettings; routes: string[]; status: BrainStatus }>("brain.get"),
+      call<Record<string, KeyStatus>>("keys.status"),
     ]);
     const rank = (e: Employee) => (e.connection === "human_assisted" ? 2 : e.enabled ? 0 : 1);
     setEmployees([...team.employees].sort((a, b) => rank(a) - rank(b) || a.priority - b.priority || a.label.localeCompare(b.label)));
     setSettings(team.settings);
+    setKeys(k);
     setBrain(b.settings);
     setRoutes({ order: b.routes, status: b.status });
   }, [call]);
@@ -170,7 +174,7 @@ export function EmployeesPanel({ call, onAddEndpoint }: { call: WorkerCall; onAd
       <details className="fold">
         <summary>Models <span>{ready.length} on, {employees.length - ready.length} off</span></summary>
       <div className="section-head">
-        <p className="hint">Turn a model on to let it join the team. Cloud models may have limits or cost money.</p>
+        <p className="hint">Connect a cloud model with your own API key, then turn it on to let it join the team. Cloud models may have limits or cost money.</p>
         <button type="button" className="btn" disabled={busy !== null} onClick={() => void act("discover", async () => {
           const r = await call<{ added: Employee[]; notes: string[] }>("employees.discover");
           return `${r.added.length ? `Added ${r.added.map((a) => a.modelId).join(", ")}, turned off and unproven.` : "No new models found."} ${r.notes.join(" ")}`;
@@ -188,7 +192,7 @@ export function EmployeesPanel({ call, onAddEndpoint }: { call: WorkerCall; onAd
           <li key={e.id}>
             <div className="run-row">
               <label><input type="checkbox" checked={e.enabled} disabled={busy !== null || e.connection === "human_assisted"} onChange={(ev) => void save(e, { enabled: ev.target.checked })} /> <strong>{e.label}</strong></label>
-              <span className={`badge ${TONE[e.state] ?? ""}`}>{words(e.state)}</span>
+              <span className={`badge ${TONE[e.state] ?? ""}`}>{e.state === "available" && keys[e.provider]?.verified ? "Connected" : e.state === "unavailable" && KEY_PAGES[e.provider] && !keys[e.provider]?.configured ? "Not connected" : words(e.state)}</span>
               <span className="hint">{e.modelId}, {COST[e.cost]}</span>
             </div>
             <div className="hint">
@@ -197,6 +201,12 @@ export function EmployeesPanel({ call, onAddEndpoint }: { call: WorkerCall; onAd
               {e.record.recentFailures[0] && ` Last failure: ${words(e.record.recentFailures[0].kind)}.`}
               {e.currentTask && ` Working on ${e.currentTask}.`} {e.detail}
             </div>
+            {KEY_PAGES[e.provider] && keys[e.provider] && (
+              <ProviderKey provider={e.provider} status={keys[e.provider]!} inTauri={inTauri} call={call} onChanged={async (connected) => {
+                if (connected && !e.enabled) await save(e, { enabled: true });
+                else await load();
+              }} />
+            )}
             {e.connection === "autonomous" && (
               <details>
                 <summary>Roles and options</summary>

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { connectProvider } from "./ProviderKey";
 import { errorText, type BrainSettings, type WorkerCall } from "./projectTypes";
 
 const LOCAL_ENDPOINT = "http://localhost:11434/v1";
@@ -25,6 +26,7 @@ function AddressRow({ name, address, open, what, inTauri }: { name: string; addr
 export function EndpointSettings({ call, connected, inTauri, onSaved }: { call: WorkerCall; connected: boolean; inTauri: boolean; onSaved: (url: string, model: string) => void }) {
   const [url, setUrl] = useState("");
   const [model, setModel] = useState("qwen3-32b");
+  const [key, setKey] = useState("");
   const [skipThinking, setSkipThinking] = useState(true);
   const [seconds, setSeconds] = useState(180);
   const [busy, setBusy] = useState(false);
@@ -48,6 +50,11 @@ export function EndpointSettings({ call, connected, inTauri, onSaved }: { call: 
     setBusy(true);
     setNote(null);
     try {
+      if (key.trim()) {
+        const k = await connectProvider("custom-openai", key.trim(), url.trim());
+        if (!k.ok) return setNote({ ok: false, text: `Nothing was saved. ${k.detail}` });
+        setKey("");
+      }
       const route = { provider: "custom-openai", modelId: model.trim(), timeoutSeconds: seconds };
       await call("brain.save", { routes: [route], customEndpoint: { baseUrl: url.trim(), modelId: model.trim(), label: "Your endpoint", disableThinking: skipThinking } });
       onSaved(url.trim(), model.trim());
@@ -75,11 +82,13 @@ export function EndpointSettings({ call, connected, inTauri, onSaved }: { call: 
         <p className="hint">Optional. Paste the address of a server that runs the model: LM Studio, vLLM, or a hosted one. It must start with https://, or http://localhost.</p>
         <label className="field">Address<input className="input" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://your-server/v1" /></label>
         <label className="field">Model name<input className="input" value={model} onChange={(e) => setModel(e.target.value)} placeholder="qwen3-32b" /></label>
+        {inTauri
+          ? <label className="field">API key, if the server needs one<input className="input" type="password" autoComplete="off" spellCheck={false} value={key} onChange={(e) => setKey(e.target.value)} placeholder="Leave empty to keep the current one" /></label>
+          : <p className="hint">If the server needs a key, add it in the Relay desktop app.</p>}
         <details>
           <summary className="hint">More options</summary>
           <label className="field">Seconds to wait for an answer<input className="input" type="number" min={10} max={180} value={seconds} onChange={(e) => setSeconds(Number(e.target.value))} /></label>
           <label className="hint"><input type="checkbox" checked={skipThinking} onChange={(e) => setSkipThinking(e.target.checked)} /> Answer directly, without a long thinking step</label>
-          <p className="hint">If the server needs a key, put CUSTOM_OPENAI_API_KEY in Relay's .env file.</p>
         </details>
         <div className="run-row">
           <button type="submit" className="btn btn-primary" disabled={!connected || busy || !isWebAddress(url) || !model.trim()}>{busy ? "Testing…" : "Save and test"}</button>

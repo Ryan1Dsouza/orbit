@@ -1,3 +1,4 @@
+mod credentials;
 mod pty_host;
 mod worker;
 
@@ -65,6 +66,42 @@ async fn worker_call(
     tauri::async_runtime::spawn_blocking(move || mgr.call_allowlisted(&method, payload))
         .await
         .map_err(|err| format!("Worker call failed: {err}"))?
+}
+
+/// Saves the key only after the provider accepts it. The key is never returned or logged.
+#[tauri::command]
+async fn connect_provider(
+    manager: State<'_, WorkerManager>,
+    provider: String,
+    key: String,
+    base_url: Option<String>,
+) -> Result<Value, String> {
+    let mgr = manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let key = key.trim();
+        let checked = mgr.check_key(&provider, key, base_url)?;
+        if checked.get("ok").and_then(Value::as_bool) == Some(true) {
+            credentials::save(&provider, key)?;
+            mgr.set_key(&provider, Some(key))?;
+        }
+        Ok(checked)
+    })
+    .await
+    .map_err(|err| format!("Connect task failed: {err}"))?
+}
+
+#[tauri::command]
+async fn disconnect_provider(
+    manager: State<'_, WorkerManager>,
+    provider: String,
+) -> Result<Value, String> {
+    let mgr = manager.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        credentials::remove(&provider)?;
+        mgr.set_key(&provider, None)
+    })
+    .await
+    .map_err(|err| format!("Disconnect task failed: {err}"))?
 }
 
 #[tauri::command]
@@ -278,6 +315,8 @@ pub fn run() {
             run_prompt,
             cancel_prompt,
             worker_call,
+            connect_provider,
+            disconnect_provider,
             restart_worker,
             get_diagnostics,
             pick_project_folder,

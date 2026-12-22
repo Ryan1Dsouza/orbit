@@ -182,3 +182,20 @@ describe("project RPC", { timeout: 60_000 }, () => {
     expect(added).toContainEqual(expect.objectContaining({ modelId: "qwen3-32b", enabled: false }));
   });
 });
+
+it("connects a provider over RPC and shows it as available", async () => {
+  const { rpc } = worker();
+  const groq = async () => (await rpc<{ employees: { provider: string; state: string }[] }>("employees.list")).employees.find((e) => e.provider === "groq")?.state;
+  const { employees } = await rpc<{ employees: Record<string, unknown>[] }>("employees.list");
+  const { id, label, provider, modelId, connection, roles, pinnedRoles, priority, cost, contextTokens, tools } = employees.find((e) => e.provider === "groq")!;
+  await rpc("employees.save", { employee: { id, label, provider, modelId, connection, enabled: true, roles, pinnedRoles, priority, cost, contextTokens, tools } });
+  try {
+    await rpc("keys.set", { provider: "groq", key: "test-key-0123456789" });
+    expect(await groq()).toBe("unverified");
+    expect(await rpc("keys.verify", { provider: "groq" })).toMatchObject({ ok: true });
+    expect(await groq()).toBe("available");
+    expect(await rpc("keys.status")).toMatchObject({ groq: { source: "stored", verified: true } });
+  } finally {
+    await rpc("keys.set", { provider: "groq", key: null });
+  }
+});

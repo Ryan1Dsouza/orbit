@@ -13,7 +13,8 @@ const MAX_DIAGNOSTICS: usize = 150;
 const MAX_STDERR_LINE_CHARS: usize = 400;
 const DEFAULT_PING_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_DISCOVER_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(20);
+/// Must outlast the worker's own probe limits: Ollama 2.5s, then two OpenCode commands at 15s each.
+const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(45);
 const DEFAULT_PROMPT_TIMEOUT_MS: u64 = 60_000;
 const DEFAULT_PROMPT_GRACE_MS: u64 = 6_000;
 const DEFAULT_CANCEL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -384,6 +385,9 @@ impl WorkerManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        #[cfg(not(test))]
+        cmd.envs(crate::credentials::worker_env());
+
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -702,6 +706,19 @@ impl WorkerManager {
         )
     }
 
+    /// These two carry an API key, so they are not in the list the page can call.
+    pub fn check_key(&self, provider: &str, key: &str, base_url: Option<String>) -> Result<Value, String> {
+        self.call_rpc(
+            "keys.check",
+            json!({ "provider": provider, "key": key, "baseUrl": base_url }),
+            Duration::from_secs(20),
+        )
+    }
+
+    pub fn set_key(&self, provider: &str, key: Option<&str>) -> Result<Value, String> {
+        self.call_rpc("keys.set", json!({ "provider": provider, "key": key }), Duration::from_secs(10))
+    }
+
     pub fn call_allowlisted(&self, method: &str, params: Value) -> Result<Value, String> {
         let timeout = match method {
             "sessions.list"
@@ -717,7 +734,6 @@ impl WorkerManager {
             | "draft.validate"
             | "ide.detect"
             | "ide.agents"
-            | "adapters.matrix"
             | "worktrees.inspect"
             | "worktrees.create"
             | "worktrees.diff"
@@ -779,15 +795,19 @@ impl WorkerManager {
             | "employees.save"
             | "employees.remove"
             | "employees.settings"
+            | "keys.status"
             | "brain.get"
             | "brain.save" => Duration::from_secs(10),
             // These return once work has been handed to the background; progress arrives as events.
             "project.start" | "project.approve" | "project.resume" | "project.merge" | "project.planRequest" | "project.importPlan" | "employees.list" | "brain.health" => {
                 Duration::from_secs(45)
             }
+            // Runs the same OpenCode probe as providers.probe.
+            "adapters.matrix" => DEFAULT_PROBE_TIMEOUT,
             "employees.discover" => Duration::from_secs(60),
             "brain.test" => Duration::from_secs(190),
             "groq.checkModels" => Duration::from_secs(15),
+            "keys.verify" => Duration::from_secs(20),
             "opencode.checkAvailability" => Duration::from_secs(45),
             "workspace.runTests" => Duration::from_secs(65),
             "workspace.applyAndRepair" | "team.recover" | "acp.dispatch" | "externalCli.run" | "workflow.run" | "draft.generate" => Duration::from_secs(90),

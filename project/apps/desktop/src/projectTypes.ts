@@ -97,6 +97,8 @@ export interface Employee {
   };
 }
 
+export interface KeyStatus { configured: boolean; source: "stored" | "process_env" | "project_dotenv" | "missing"; /** The provider accepted this exact key. */ verified: boolean }
+
 export interface TeamSettings {
   allowPaid: boolean;
   maxWorkers: number;

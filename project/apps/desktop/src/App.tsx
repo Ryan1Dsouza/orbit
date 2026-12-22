@@ -3024,7 +3024,7 @@ export function App() {
                 </div>
 
                 {connected
-                  ? <EmployeesPanel key={teamVersion} call={workerCall} onAddEndpoint={() => setSettingsOpen(true)} />
+                  ? <EmployeesPanel key={teamVersion} call={workerCall} inTauri={inTauri} onAddEndpoint={() => setSettingsOpen(true)} />
                   : <div className="notice notice-inline"><span>{scan.note ? `Relay's helper did not answer. ${scan.note}` : "Connecting to Relay's helper…"}</span>{scan.note && <button type="button" className="btn" onClick={() => void refreshEnvironment()}>Try again</button>}</div>}
 
                 <div className="section">

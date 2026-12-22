@@ -24,3 +24,6 @@ log = "0.4"
 tauri = { version = "2.13.1", features = [] }
 tauri-plugin-log = "2"
 portable-pty = "0.9"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+keyring = { version = "3.6", default-features = false, features = ["windows-native", "apple-native"] }

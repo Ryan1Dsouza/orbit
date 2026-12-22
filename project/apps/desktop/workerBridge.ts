@@ -13,7 +13,7 @@ const ALLOWED = new Set([
   "agents.discover", "providers.probe", "adapters.matrix", "acp.probe", "connectors.list", "team.configDefault",
   "ide.agents", "ide.configPreview", "externalCli.status", "projects.list",
   "employees.list", "employees.discover", "employees.save", "employees.settings",
-  "brain.get", "brain.save", "brain.health", "brain.test",
+  "keys.status", "brain.get", "brain.save", "brain.health", "brain.test",
 ]);
 const WORKER = fileURLToPath(new URL("../orchestrator/dist/worker.js", import.meta.url));
 const PROJECT = fileURLToPath(new URL("../..", import.meta.url));

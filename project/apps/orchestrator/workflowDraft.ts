@@ -262,7 +262,7 @@ export interface OptionalAdapterSpec {
   envKeyName: "GEMINI_API_KEY" | "GROQ_API_KEY";
   endpoint: string;
   configured: boolean;
-  keySource: "process_env" | "project_dotenv" | "missing";
+  keySource: "stored" | "process_env" | "project_dotenv" | "missing";
   billingConfirmedZeroCost: false;
   note: string;
 }

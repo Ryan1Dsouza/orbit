@@ -1,3 +1,5 @@
+import { storedKeyValues } from "./envLoader.js";
+
 const REDACTED = "[REDACTED]";
 
 const SECRET_PATTERNS: ReadonlyArray<{ pattern: RegExp; replacement: string }> = [
@@ -37,7 +39,7 @@ export function redactSecrets(
   for (const { pattern, replacement } of SECRET_PATTERNS) {
     output = output.replace(pattern, replacement);
   }
-  for (const secret of extraSecrets) {
+  for (const secret of [...extraSecrets, ...storedKeyValues()]) {
     if (secret && secret.length >= 12 && output.includes(secret)) {
       output = output.split(secret).join(REDACTED);
     }

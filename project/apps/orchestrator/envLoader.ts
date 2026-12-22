@@ -11,6 +11,23 @@ export type AllowedAdapterKey = (typeof ALLOWED_ADAPTER_KEYS)[number];
 
 const ALLOWED_KEY_SET = new Set<string>(ALLOWED_ADAPTER_KEYS);
 
+/** Keys the user connected in the desktop app. The host keeps them in the system credential store. */
+const stored = new Map<AllowedAdapterKey, string>();
+for (const name of ALLOWED_ADAPTER_KEYS) {
+  // Moved out of the environment at once, so no child process inherits them.
+  const value = process.env[`RELAY_STORED_${name}`]?.trim();
+  delete process.env[`RELAY_STORED_${name}`];
+  if (value) stored.set(name, value);
+}
+
+export function setStoredKey(name: AllowedAdapterKey, value: string | null): void {
+  if (value) stored.set(name, value);
+  else stored.delete(name);
+}
+
+/** For redaction only. */
+export const storedKeyValues = (): string[] => [...stored.values()];
+
 function resolveProjectDotEnvPath(): string {
   // apps/orchestrator/[dist/]envLoader.js -> project/.env
   const currentDir = path.dirname(fileURLToPath(import.meta.url));
@@ -52,7 +69,7 @@ function parseSingleEnvKey(rawContent: string, targetKey: AllowedAdapterKey): st
 export interface ScopedKeyStatus {
   keyName: AllowedAdapterKey;
   configured: boolean;
-  source: "process_env" | "project_dotenv" | "missing";
+  source: "stored" | "process_env" | "project_dotenv" | "missing";
 }
 
 export interface ScopedKeyLoaderOptions {
@@ -72,6 +89,8 @@ export function loadScopedApiKey(
   if (!ALLOWED_KEY_SET.has(keyName)) {
     throw new Error(`Disallowed scoped API key request: ${String(keyName)}`);
   }
+  const connected = stored.get(keyName);
+  if (connected) return connected;
 
   const env = options.env ?? process.env;
   const fromProcess = env[keyName];
@@ -105,6 +124,7 @@ export function getScopedKeyStatus(
   if (!ALLOWED_KEY_SET.has(keyName)) {
     throw new Error(`Disallowed scoped API key request: ${String(keyName)}`);
   }
+  if (stored.has(keyName)) return { keyName, configured: true, source: "stored" };
   const env = options.env ?? process.env;
   const fromProcess = env[keyName];
   if (typeof fromProcess === "string" && fromProcess.trim().length > 0) {

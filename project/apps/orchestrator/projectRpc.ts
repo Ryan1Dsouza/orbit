@@ -15,6 +15,7 @@ import {
   type TeamConfig, type TeamOrchestrator,
 } from "./teamEngine.js";
 import { loadScopedApiKey, type ScopedKeyLoaderOptions } from "./envLoader.js";
+import { createProviderKeys, customModelsUrl, KeyProviderSchema } from "./providerKeys.js";
 import { runApprovedProjectTest } from "./workspace.js";
 
 /**
@@ -76,6 +77,8 @@ export function createProjectServices(o: ProjectServicesOptions) {
     return routes.some((r) => routeId(r) === routeId(LOCAL_BRAIN)) ? routes : [...routes, LOCAL_BRAIN];
   };
 
+  const keys = createProviderKeys({ store: o.store, fetchFn, loaderOptions: o.loaderOptions, customBaseUrl: () => brainSettings().customEndpoint?.baseUrl ?? null });
+
   const paidAllowed = () => {
     const allow = registry.settings().allowPaid;
     return registry.profiles().filter((p) => allow && p.enabled && p.cost === "paid").map((p) => p.provider)
@@ -114,17 +117,21 @@ export function createProjectServices(o: ProjectServicesOptions) {
     const config: TeamConfig = { manager: role, builder: role, reviewer: role, maxRounds: 1, customEndpoint: brainSettings().customEndpoint };
     const pool = await o.orchestrator.buildCandidatePool(o.store, config, { authorizedProviders: paidAllowed() });
     return new Map(
-      pool.map((c) => [
-        c.id,
-        {
-          installed: c.health !== "offline",
-          // A present key or CLI is not proof of a working login.
-          authenticated: c.provider === "ollama" ? true : null,
-          reachable: c.health === "offline" || c.health === "blocked" ? false : c.provider === "ollama" ? c.health === "ready" : null,
-          cooldownUntilMs: c.cooldownUntilMs ?? null,
-          detail: c.reason ?? "",
-        },
-      ]),
+      pool.map((c) => {
+        // A present key or CLI is not proof of a working login. A key the provider accepted is.
+        const keyed = KeyProviderSchema.safeParse(c.provider);
+        const accepted = keyed.success && c.health !== "offline" && c.health !== "blocked" && keys.verified(keyed.data);
+        return [
+          c.id,
+          {
+            installed: c.health !== "offline",
+            authenticated: c.provider === "ollama" || accepted ? true : null,
+            reachable: c.health === "offline" || c.health === "blocked" ? false : c.provider === "ollama" ? c.health === "ready" : accepted ? true : null,
+            cooldownUntilMs: c.cooldownUntilMs ?? null,
+            detail: accepted ? "The key was accepted. Free limits may apply." : c.reason ?? "",
+          },
+        ];
+      }),
     );
   };
 
@@ -136,9 +143,8 @@ export function createProjectServices(o: ProjectServicesOptions) {
   const listCustomModels = async (): Promise<string[]> => {
     const endpoint = brainSettings().customEndpoint;
     if (!endpoint) return [];
-    const base = validateCustomEndpointUrl(endpoint.baseUrl);
     const key = loadScopedApiKey("CUSTOM_OPENAI_API_KEY", o.loaderOptions);
-    const res = await fetchFn(`${base.origin}${base.pathname.replace(/\/chat\/completions$|\/+$/, "")}/models`, {
+    const res = await fetchFn(customModelsUrl(endpoint.baseUrl), {
       headers: key ? { authorization: `Bearer ${key}` } : {}, signal: AbortSignal.timeout(8_000),
     });
     if (!res.ok) throw new Error(`The endpoint answered HTTP ${res.status} for its model list.`);
@@ -312,6 +318,18 @@ export function createProjectServices(o: ProjectServicesOptions) {
     "employees.benchmark": (p) => {
       const q = z.object({ id: str, authorized: z.boolean().default(false) }).parse(p);
       return benchmark(q.id, q.authorized);
+    },
+    "keys.status": () => keys.status(),
+    "keys.verify": (p) => keys.checkCurrent(z.object({ provider: KeyProviderSchema }).parse(p).provider),
+    // The next two carry a key. Only the desktop host calls them; the page cannot (worker.rs, workerBridge.ts).
+    "keys.check": (p) => {
+      const q = z.object({ provider: KeyProviderSchema, key: z.string(), baseUrl: z.string().nullish() }).parse(p);
+      return keys.check(q.provider, q.key.trim(), q.baseUrl ?? undefined);
+    },
+    "keys.set": (p) => {
+      const q = z.object({ provider: KeyProviderSchema, key: z.string().nullable() }).parse(p);
+      keys.set(q.provider, q.key?.trim() || null);
+      return keys.status();
     },
     "brain.get": () => ({ settings: brainSettings(), routes: brainRoutes().map(routeId), status: runner.getBrain().status() }),
     "brain.save": (p) => {
