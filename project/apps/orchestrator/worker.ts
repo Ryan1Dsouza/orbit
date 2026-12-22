@@ -9,6 +9,7 @@ import {
 } from "./connectors.js";
 import { probeAntigravityAcp } from "./acpAdapter.js";
 import { AcpClientManager } from "./acpClient.js";
+import { IdeAutoRunner } from "./ideAutoRun.js";
 import { buildAdapterMatrix } from "./adapters.js";
 import { buildCliAdapterCatalog } from "./cliAdapters.js";
 import { ExternalCliRunner, type ExternalCliProvider } from "./externalCliRunner.js";
@@ -222,6 +223,7 @@ export function createWorkerHandler(options: WorkerHandlerOptions = {}) {
     });
 
   const acpManager = new AcpClientManager();
+  const ideAutoRunner = new IdeAutoRunner((store, r) => acpManager.dispatchTask(store, r));
   const externalCliRunner = new ExternalCliRunner(runner);
 
   const teamOrchestrator = new TeamOrchestrator({
@@ -1182,6 +1184,7 @@ export function createWorkerHandler(options: WorkerHandlerOptions = {}) {
       case "ide.share.list": {
         const p = reqParamsAsRecord(req.params);
         return successResponse(req.id, {
+          runs: ideAutoRunner.status(),
           shares: getStore().listIdeTaskShares({
             projectRoot: typeof p.projectRoot === "string" && p.projectRoot.trim() ? p.projectRoot.trim() : undefined,
           }),
@@ -1901,6 +1904,11 @@ export function createWorkerHandler(options: WorkerHandlerOptions = {}) {
 
       if (parsed.method === "acp.dispatch") {
         const p = reqParamsAsRecord(parsed.params);
+        // A shared task runs in the background; ide.share.list reports its progress.
+        if (typeof p.shareId === "string") {
+          const { ok, error } = ideAutoRunner.start(getStore(), p.shareId);
+          return successResponse(parsed.id, { ok, error });
+        }
         if (typeof p.projectRoot !== "string" || typeof p.worktreePath !== "string" || typeof p.prompt !== "string") {
           return errorResponse(parsed.id, JSON_RPC_ERRORS.INVALID_PARAMS, "acp.dispatch requires projectRoot, worktreePath, and prompt.");
         }

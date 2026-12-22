@@ -26,6 +26,8 @@ export interface AcpRunRequest {
   role: "manager" | "builder" | "reviewer";
   modelId?: string;
   prompt: string;
+  /** Shown in History instead of the start of the prompt. */
+  title?: string;
   timeoutMs?: number;
   /** Test seam ONLY — production uses probed `agy` binary with fixed argv ["acp"]. */
   executableOverride?: { command: string; args: string[] };
@@ -243,12 +245,12 @@ export class AcpClientManager {
       args = ["acp"];
     }
 
-    const timeoutMs = Math.min(Math.max(req.timeoutMs ?? 60_000, 1_500), 120_000);
+    const timeoutMs = Math.min(Math.max(req.timeoutMs ?? 60_000, 1_500), 300_000);
     const revHash = hashRevision({ runId: req.runId, worktree: wtCheck.canonical, prompt: req.prompt });
 
     store.saveWorkflow({
       id: req.runId,
-      title: `ACP (${req.role}): ${req.prompt.slice(0, 80)}`,
+      title: req.title ?? `ACP (${req.role}): ${req.prompt.slice(0, 80)}`,
       projectRoot: req.projectRoot,
       inputJson: JSON.stringify({ worktreeId: req.worktreeId ?? null, role: req.role, modelId: req.modelId ?? null }),
       graphJson: JSON.stringify({ kind: "managed_acp_session" }),
@@ -342,11 +344,14 @@ export class AcpClientManager {
 
       // Server-initiated notification: stream progress/chunks (redacted!).
       if (msg.method === "session/update" && msg.id === undefined) {
-        const params = msg.params as { update?: { type?: string; content?: { text?: string } } } | undefined;
+        const params = msg.params as { update?: { sessionUpdate?: string; type?: string; content?: { text?: string } } } | undefined;
+        // Reasoning and tool updates also carry text; only the answer belongs in the output.
+        const kind = params?.update?.sessionUpdate ?? params?.update?.type;
+        if (kind && kind !== "agent_message_chunk") return;
         const text = redactSecrets(String(params?.update?.content?.text ?? ""));
         if (text) {
           outputBuf += text;
-          if (outputBuf.length > 64_000) outputBuf = outputBuf.slice(-64_000);
+          if (outputBuf.length > 400_000) outputBuf = outputBuf.slice(-400_000);
           req.onUpdate?.({ type: "chunk", text });
         }
         return;
@@ -429,7 +434,7 @@ export class AcpClientManager {
       });
       store.saveWorkflow({
         id: req.runId,
-        title: `ACP (${req.role}): ${req.prompt.slice(0, 80)}`,
+        title: req.title ?? `ACP (${req.role}): ${req.prompt.slice(0, 80)}`,
         projectRoot: req.projectRoot,
         inputJson: JSON.stringify({ worktreeId: req.worktreeId ?? null, role: req.role, modelId: req.modelId ?? null }),
         graphJson: JSON.stringify({ kind: "managed_acp_session", acpSessionId, availableModels, deniedRequests }),

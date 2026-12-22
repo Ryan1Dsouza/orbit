@@ -563,6 +563,12 @@ export function discoverAgents(options: DiscoveryOptions = {}): DiscoverySnapsho
         break;
       }
     }
+    // The Antigravity installer puts agy here and does not always add it to PATH.
+    if (!match && target.id === "agy" && platform === "win32") {
+      const home = getEnvInsensitive(env, "USERPROFILE");
+      const own = home ? path.win32.join(home, ".gemini", "bin", "agy.exe") : null;
+      if (own && fs.isFile(own)) match = { executablePath: own, resolvedVia: "exe" };
+    }
 
     const companion = target.companionAppId
       ? companionById.get(target.companionAppId) ?? null

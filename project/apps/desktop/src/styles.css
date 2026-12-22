@@ -2356,3 +2356,10 @@ details.drawer-section[open] > * + * { margin-top: 10px; }
 .plan-ready li p { margin: 4px 0 6px; }
 .plan-ready small { display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--text-muted); }
 .plan-ready-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+/* Setup steps beside the optional app connections. */
+.connect-help { margin-top: 8px; font-size: 12.5px; }
+.connect-help summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+.connect-help > strong { display: block; margin-top: 10px; }
+.connect-help ol { margin: 4px 0 0; padding-left: 18px; display: grid; gap: 6px; }
+.connect-help code { display: block; margin: 6px 0; padding: 8px 10px; border-radius: 6px; background: var(--accent-soft); font-family: var(--mono); font-size: 11.5px; white-space: normal; overflow-wrap: anywhere; }

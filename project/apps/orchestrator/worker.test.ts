@@ -129,7 +129,7 @@ describe("built worker stdio subprocess", () => {
 
     const child = spawn(process.execPath, [path.toNamespacedPath(builtWorkerPath)], {
       stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, PATH: "" },
+      env: { ...process.env, PATH: "", USERPROFILE: "" },
     });
 
     const messages: Array<Record<string, unknown>> = [];

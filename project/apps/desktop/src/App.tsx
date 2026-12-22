@@ -44,6 +44,7 @@ import {
   type ApprovedRunnerSpec,
   type FolderPickerKind,
 } from "./projectGuard";
+import { ConnectHelp } from "./ConnectHelp";
 import { EmployeesPanel } from "./EmployeesPanel";
 import { EndpointSettings } from "./EndpointSettings";
 import { ProjectRunPanel } from "./ProjectRunPanel";
@@ -337,7 +338,7 @@ export function App() {
   const [showMemoryPanel, setShowMemoryPanel] = useState(false);
   const [reviewShares, setReviewShares] = useState<StoredReviewShare[]>([]);
   const [reviewFindings, setReviewFindings] = useState<StoredReviewFinding[]>([]);
-  const [ideShares, setIdeShares] = useState<Array<{ id: string; title: string; status: string; revisionHash: string; projectRoot: string }>>([]);
+  const [ideShares, setIdeShares] = useState<Array<{ id: string; workflowId: string; title: string; status: string; revisionHash: string; projectRoot: string }>>([]);
   const [ideProposals, setIdeProposals] = useState<Array<{ id: string; shareId: string; workflowId: string; worktreeId: string | null; clientName: string; summary: string; proposedFiles: Array<{ relPath: string; newContent: string }>; status: string }>>([]);
   const [agyConfigPreview, setAgyConfigPreview] = useState<{ globalConfigPath: string | null; workspaceConfigPath: string | null; configuredInFile: boolean; mergedConfigPreviewJson: string; backupAndRollbackSteps: string[] } | null>(null);
   const [extCliItems, setExtCliItems] = useState<Array<{ id: string; detected: boolean; resolvedVia: string | null; shimPath: string | null; resolvedCommand: string | null; resolutionKind: string; failClosedDefault: boolean; opencodeCooldown: boolean; opencodeState: string | null }>>([]);
@@ -356,6 +357,7 @@ export function App() {
     useState<SharedContextEnvelope | null>(null);
   const [pastedReply, setPastedReply] = useState("");
   const [pasteNotice, setPasteNotice] = useState<string | null>(null);
+  const [ideRuns, setIdeRuns] = useState<Record<string, { state: "running" | "received" | "failed" | "cancelled"; detail: string }>>({});
   const [acpStatus, setAcpStatus] = useState<{ status: string; reason: string } | null>(null);
 
   const ollamaReady = Boolean(
@@ -561,13 +563,14 @@ export function App() {
       const scopeToken = projectGuardRef.current.capture();
       try {
         const [sh, pr, cfg, cliSt] = await Promise.all([
-          workerCall<{ shares: typeof ideShares }>("ide.share.list", root ? { projectRoot: root } : {}),
+          workerCall<{ shares: typeof ideShares; runs?: typeof ideRuns }>("ide.share.list", root ? { projectRoot: root } : {}),
           workerCall<{ proposals: typeof ideProposals }>("ide.proposals.list", root ? { projectRoot: root } : {}),
           workerCall<typeof agyConfigPreview>("ide.configPreview", root ? { workspaceRoot: root } : {}),
           workerCall<{ items: typeof extCliItems }>("externalCli.status"),
         ]);
         if (mountedRef.current && projectGuardRef.current.isCurrent(scopeToken)) {
           setIdeShares(sh.shares ?? []);
+          setIdeRuns(sh.runs ?? {});
           setIdeProposals(pr.proposals ?? []);
           setAgyConfigPreview(cfg ?? null);
           setExtCliItems(cliSt.items ?? []);
@@ -579,12 +582,19 @@ export function App() {
     [inTauri, activeProject],
   );
 
+  const ideWorking = Object.values(ideRuns).some((r) => r.state === "running");
+  useEffect(() => {
+    if (!ideWorking) return;
+    const t = setInterval(() => void refreshIdeMcp(), 3_000);
+    return () => clearInterval(t);
+  }, [ideWorking, refreshIdeMcp]);
+
   const handleShareIdeTask = useCallback(
-    async (synthetic: boolean) => {
+    async (synthetic: boolean, start = false) => {
       if (!inTauri) return;
       setError(null);
       try {
-        const res = await workerCall<{ ok: boolean; error?: string }>("ide.share.create", {
+        const res = await workerCall<{ ok: boolean; error?: string; share?: { id: string } }>("ide.share.create", {
           syntheticDemo: synthetic,
           projectRoot: activeProject?.rootPath ?? undefined,
           worktreeId: !synthetic ? activeWorktree?.id ?? undefined : undefined,
@@ -596,6 +606,10 @@ export function App() {
         if (!res.ok) {
           setError(res.error ?? "Could not share IDE task brief.");
           return;
+        }
+        if (start && res.share) {
+          const begun = await workerCall<{ ok: boolean; error?: string }>("acp.dispatch", { shareId: res.share.id });
+          if (!begun.ok) setError(begun.error ?? "Antigravity could not be started.");
         }
         await refreshIdeMcp(activeProject?.rootPath);
       } catch (err) {
@@ -2921,6 +2935,7 @@ export function App() {
                   <button type="button" className="btn" disabled={!inTauri} onClick={() => void handleCreateSyntheticReviewShare()}>
                     Try with an example
                   </button>
+                  <ConnectHelp kind="claude" copied={copiedKey === "help-claude"} onCopy={(text) => handleCopy("help-claude", text)} onOpenTeam={() => setView("team")} />
                   {reviewShares.filter((s) => s.status !== "revoked").slice(0, 4).map((sh) => (
                     <div key={sh.id} className="kv-row" style={{ padding: "6px 0" }}>
                       <div style={{ minWidth: 0 }}>
@@ -2969,10 +2984,15 @@ export function App() {
                   </div>
                   <div className="hint" style={{ fontSize: 11.5 }}>
                     {acpStatus?.status === "available"
-                      ? "Relay can start Antigravity by itself."
+                      ? "Relay can start Antigravity in the background. Your goal and this project's code go to Google, and nothing changes until you approve it."
                       : "Start the work from inside your editor. Relay cannot start it for you."}
                   </div>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {acpStatus?.status === "available" && (
+                      <button type="button" className="btn btn-primary" onClick={() => void handleShareIdeTask(false, true)} disabled={!activeProject || !goal.trim() || ideWorking}>
+                        {ideWorking ? "Antigravity is working…" : "Send to Antigravity"}
+                      </button>
+                    )}
                     <button type="button" className="btn" onClick={() => void handleShareIdeTask(false)} disabled={!activeProject || !goal.trim()}>
                       Share goal
                     </button>
@@ -2980,13 +3000,19 @@ export function App() {
                       Try with an example
                     </button>
                   </div>
+                  {(!activeProject || !goal.trim()) && <div className="hint" style={{ fontSize: 11.5 }}>Open a project and type a goal in the big box first.</div>}
+                  <ConnectHelp kind="editor" copied={copiedKey === "help-editor"} onCopy={(text) => handleCopy("help-editor", text)} onOpenTeam={() => setView("team")} />
                   {ideShares.filter((s) => s.status !== "revoked").slice(0, 3).map((s) => (
                     <div key={s.id} className="kv-row" style={{ padding: "5px 0" }}>
                       <div style={{ minWidth: 0 }}>
                         <div className="kv-key" style={{ fontSize: 12 }}>{s.title}</div>
                         <div className="mono hint" style={{ fontSize: 10.5 }}>{s.id} · {s.revisionHash.slice(0, 8)}</div>
+                        {ideRuns[s.id] && <div role="status" style={{ fontSize: 12 }}>{ideRuns[s.id]!.detail}</div>}
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                        {ideRuns[s.id]?.state === "running" && (
+                          <button type="button" className="btn btn-ghost" onClick={() => void workerCall("acp.cancel", { runId: s.workflowId }).then(() => refreshIdeMcp())}>Stop</button>
+                        )}
                         <span className={`badge ${s.status === "pending" ? "badge-warn" : s.status === "proposal_received" ? "badge-ok" : "badge-err"}`}>{s.status}</span>
                         {s.status === "pending" && (
                           <button type="button" className="btn btn-ghost" onClick={() => void workerCall("ide.share.revoke", { shareId: s.id, projectRoot: s.projectRoot }).then(() => refreshIdeMcp()).catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)))}>

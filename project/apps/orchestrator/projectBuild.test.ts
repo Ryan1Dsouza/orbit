@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
+import { probeAntigravityAcp } from "./acpAdapter.js";
 import { buildIdeAgentCatalog } from "./ideAgents.js";
 import { createMcpHandler } from "./mcpServer.js";
 import { RelayStore } from "./store.js";
@@ -240,7 +241,8 @@ export function finalTotalCents(totalCents, discountCents) {
       const ag = before.ides.find((i) => i.ideId === "antigravity-ide")!;
       expect(ag.detectionDoesNotEqualModelAccess).toBe(true);
       const helium = ag.agents.find((a) => a.modelId === "helium")!;
-      expect(helium.selectableForAutoRun).toBe(false);
+      // Selectable only where the installed agy tool really offers background sessions.
+      expect(helium.selectableForAutoRun).toBe(probeAntigravityAcp().supportsAcp);
 
       // Real MCP initialize call triggers observed heartbeat in SQLite!
       const mcp = createMcpHandler({ store });
