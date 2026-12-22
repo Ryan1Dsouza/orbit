@@ -22,10 +22,10 @@ function getAudioContext(): AudioContext | null {
 
 /**
  * Play a rich, loud, warm Pixar-inspired Orbit intro chime via Web Audio API:
- * routed through a DynamicsCompressor so it sounds full and clear with zero clipping.
+ * starts immediately at ctx.currentTime (zero delay) through a DynamicsCompressor.
  */
 function playOrbitChime(ctx: AudioContext): AudioNode {
-  const now = ctx.currentTime + 0.03;
+  const now = ctx.currentTime;
 
   const compressor = ctx.createDynamicsCompressor();
   compressor.threshold.setValueAtTime(-16, now);
@@ -36,39 +36,37 @@ function playOrbitChime(ctx: AudioContext): AudioNode {
   compressor.connect(ctx.destination);
 
   const master = ctx.createGain();
-  master.gain.setValueAtTime(0.001, now);
-  master.gain.linearRampToValueAtTime(0.85, now + 0.08);
+  master.gain.setValueAtTime(0.85, now);
   master.gain.setValueAtTime(0.85, now + 2.6);
   master.gain.exponentialRampToValueAtTime(0.001, now + 3.6);
   master.connect(compressor);
 
-  // 1) Playful warm bounce pop (planet landing)
+  // 1) Playful warm bounce pop (starts immediately)
   const pop = ctx.createOscillator();
   const popGain = ctx.createGain();
   pop.type = "sine";
-  pop.frequency.setValueAtTime(180, now + 0.05);
-  pop.frequency.exponentialRampToValueAtTime(360, now + 0.22);
-  pop.frequency.exponentialRampToValueAtTime(220, now + 0.42);
-  popGain.gain.setValueAtTime(0.001, now + 0.05);
-  popGain.gain.linearRampToValueAtTime(0.58, now + 0.12);
-  popGain.gain.exponentialRampToValueAtTime(0.001, now + 0.52);
+  pop.frequency.setValueAtTime(180, now);
+  pop.frequency.exponentialRampToValueAtTime(360, now + 0.18);
+  pop.frequency.exponentialRampToValueAtTime(220, now + 0.38);
+  popGain.gain.setValueAtTime(0.001, now);
+  popGain.gain.linearRampToValueAtTime(0.58, now + 0.05);
+  popGain.gain.exponentialRampToValueAtTime(0.001, now + 0.48);
   pop.connect(popGain);
   popGain.connect(master);
-  pop.start(now + 0.05);
-  pop.stop(now + 0.56);
+  pop.start(now);
+  pop.stop(now + 0.52);
 
   // 2) Bright sparkling orbital chimes (C5 - E5 - G5 - B5 - D6 - E6)
   const chimes = [
-    { freq: 523.25, t: 0.35, dur: 1.0, vol: 0.38 },
-    { freq: 659.25, t: 0.58, dur: 1.05, vol: 0.38 },
-    { freq: 783.99, t: 0.84, dur: 1.15, vol: 0.4 },
-    { freq: 987.77, t: 1.12, dur: 1.25, vol: 0.36 },
-    { freq: 1174.66, t: 1.38, dur: 1.4, vol: 0.34 },
-    { freq: 1318.51, t: 1.62, dur: 1.5, vol: 0.28 },
+    { freq: 523.25, t: 0.22, dur: 1.0, vol: 0.38 },
+    { freq: 659.25, t: 0.45, dur: 1.05, vol: 0.38 },
+    { freq: 783.99, t: 0.72, dur: 1.15, vol: 0.4 },
+    { freq: 987.77, t: 1.0, dur: 1.25, vol: 0.36 },
+    { freq: 1174.66, t: 1.26, dur: 1.4, vol: 0.34 },
+    { freq: 1318.51, t: 1.5, dur: 1.5, vol: 0.28 },
   ];
 
   for (const n of chimes) {
-    // Primary bell tone
     const osc = ctx.createOscillator();
     const g = ctx.createGain();
     osc.type = "triangle";
@@ -81,7 +79,6 @@ function playOrbitChime(ctx: AudioContext): AudioNode {
     osc.start(now + n.t);
     osc.stop(now + n.t + n.dur + 0.06);
 
-    // Subtle upper harmonic shimmer
     const sh = ctx.createOscillator();
     const shg = ctx.createGain();
     sh.type = "sine";
@@ -102,34 +99,32 @@ function playOrbitChime(ctx: AudioContext): AudioNode {
     const filter = ctx.createBiquadFilter();
     const g = ctx.createGain();
     osc.type = "sawtooth";
-    osc.frequency.setValueAtTime(freq, now + 1.25);
+    osc.frequency.setValueAtTime(freq, now + 1.15);
     filter.type = "lowpass";
-    filter.frequency.setValueAtTime(480, now + 1.25);
-    filter.frequency.exponentialRampToValueAtTime(1450, now + 2.15);
-    filter.frequency.exponentialRampToValueAtTime(620, now + 3.4);
-    g.gain.setValueAtTime(0.001, now + 1.25);
-    g.gain.linearRampToValueAtTime(0.11, now + 1.85);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 3.55);
+    filter.frequency.setValueAtTime(480, now + 1.15);
+    filter.frequency.exponentialRampToValueAtTime(1450, now + 2.05);
+    filter.frequency.exponentialRampToValueAtTime(620, now + 3.3);
+    g.gain.setValueAtTime(0.001, now + 1.15);
+    g.gain.linearRampToValueAtTime(0.11, now + 1.75);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 3.45);
     osc.connect(filter);
     filter.connect(g);
     g.connect(master);
-    osc.start(now + 1.25);
-    osc.stop(now + 3.6);
+    osc.start(now + 1.15);
+    osc.stop(now + 3.5);
   }
 
   return master;
 }
 
 /**
- * Pixar-inspired theatrical title intro themed around "ORBIT" with
- * loud, reliable Web Audio chime + automatic first-gesture unlock.
+ * Pixar-inspired theatrical title intro themed around "ORBIT".
+ * Always plays its synthesized chime immediately on load with no mute option.
  */
 export function OrbitIntro({ onComplete }: OrbitIntroProps) {
   const [exiting, setExiting] = useState(false);
-  const [soundState, setSoundState] = useState<"playing" | "blocked" | "muted">("blocked");
   const masterNodeRef = useRef<AudioNode | null>(null);
   const playedThisMountRef = useRef(false);
-  const mutedRef = useRef(false);
 
   const silenceCurrent = useCallback(() => {
     const node = masterNodeRef.current as GainNode | null;
@@ -146,56 +141,46 @@ export function OrbitIntro({ onComplete }: OrbitIntroProps) {
     }
   }, []);
 
-  const triggerSound = useCallback(async (force = false) => {
-    if (mutedRef.current && !force) return;
-    if (playedThisMountRef.current && !force) return;
+  const triggerSound = useCallback(() => {
+    if (playedThisMountRef.current) return;
     const ctx = getAudioContext();
-    if (!ctx) {
-      setSoundState("muted");
-      return;
-    }
+    if (!ctx) return;
 
-    try {
-      if (ctx.state === "suspended") {
-        await ctx.resume();
-      }
-      if (ctx.state !== "running") {
-        setSoundState("blocked");
-        return;
-      }
+    const play = () => {
+      if (playedThisMountRef.current || ctx.state !== "running") return;
       silenceCurrent();
       playedThisMountRef.current = true;
-      mutedRef.current = false;
       masterNodeRef.current = playOrbitChime(ctx);
-      setSoundState("playing");
+    };
+
+    try {
+      if (ctx.state === "running") {
+        play();
+      } else {
+        void ctx.resume().then(play).catch(() => {});
+      }
     } catch {
-      setSoundState("blocked");
+      // autoplay policy fallback handled by gesture listeners below
     }
   }, [silenceCurrent]);
 
   useEffect(() => {
+    triggerSound();
+
+    // If the browser blocks autoplay until first gesture, trigger the instant one happens
+    const handleGesture = () => {
+      if (!playedThisMountRef.current) {
+        triggerSound();
+      }
+    };
+
+    window.addEventListener("pointerdown", handleGesture, { capture: true });
+    window.addEventListener("keydown", handleGesture, { capture: true });
+    window.addEventListener("touchstart", handleGesture, { capture: true });
+
     const prefersReduced =
       typeof window !== "undefined" &&
       window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-
-    let unlocked = false;
-
-    if (!prefersReduced) {
-      void triggerSound(false);
-    } else {
-      setSoundState("muted");
-    }
-
-    // Auto-unlock sound reliably on the VERY FIRST click, tap, or keypress anywhere
-    const handleFirstGesture = () => {
-      if (unlocked || mutedRef.current || playedThisMountRef.current) return;
-      unlocked = true;
-      void triggerSound(false);
-    };
-
-    window.addEventListener("pointerdown", handleFirstGesture, { capture: true });
-    window.addEventListener("keydown", handleFirstGesture, { capture: true });
-    window.addEventListener("touchstart", handleFirstGesture, { capture: true });
 
     const exitDelay = prefersReduced ? 900 : 3400;
     const doneDelay = prefersReduced ? 1400 : 4200;
@@ -206,25 +191,13 @@ export function OrbitIntro({ onComplete }: OrbitIntroProps) {
     }, doneDelay);
 
     return () => {
-      window.removeEventListener("pointerdown", handleFirstGesture, { capture: true });
-      window.removeEventListener("keydown", handleFirstGesture, { capture: true });
-      window.removeEventListener("touchstart", handleFirstGesture, { capture: true });
+      window.removeEventListener("pointerdown", handleGesture, { capture: true });
+      window.removeEventListener("keydown", handleGesture, { capture: true });
+      window.removeEventListener("touchstart", handleGesture, { capture: true });
       window.clearTimeout(exitTimer);
       window.clearTimeout(doneTimer);
     };
   }, [onComplete, triggerSound]);
-
-  const handleToggleSound = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (soundState === "playing") {
-      mutedRef.current = true;
-      silenceCurrent();
-      setSoundState("muted");
-    } else {
-      mutedRef.current = false;
-      void triggerSound(true);
-    }
-  };
 
   const handleSkip = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -301,18 +274,6 @@ export function OrbitIntro({ onComplete }: OrbitIntroProps) {
       <div className={`oi-bloom ${exiting ? "oi-bloom-on" : ""}`} aria-hidden="true" />
 
       <div className="oi-controls">
-        <button
-          type="button"
-          className="oi-skip"
-          onClick={handleToggleSound}
-          aria-label={soundState === "playing" ? "Mute intro sound" : "Enable intro sound"}
-        >
-          {soundState === "playing"
-            ? "🔊 Sound on"
-            : soundState === "blocked"
-              ? "🔇 Click for sound"
-              : "🔇 Muted"}
-        </button>
         <button type="button" className="oi-skip" onClick={handleSkip}>
           Skip intro
         </button>
