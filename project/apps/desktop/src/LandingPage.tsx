@@ -96,7 +96,7 @@ export function LandingPage({
 
   return (
     <div className="wf-landing">
-      {/* Minimal floating topbar */}
+      {/* Full-width top navigation bar */}
       <header className="wf-header">
         <div className="wf-header-inner">
           <button
@@ -142,71 +142,75 @@ export function LandingPage({
       </header>
 
       <main className="wf-main">
-        {/* Serene Editorial Hero */}
+        {/* Full-width asymmetric split hero */}
         <section className="wf-hero">
-          <div className="wf-kicker">
-            <span className="dot dot-green" />
-            <span>Your AI engineering team</span>
+          <div className="wf-hero-copy">
+            <div className="wf-kicker">
+              <span className="dot dot-green" />
+              <span>Your AI engineering team</span>
+            </div>
+
+            <h1 className="wf-h1">
+              Hire an <em>AI team</em> to build your project.
+            </h1>
+
+            <p className="wf-lead">
+              Give one task. A full crew of agents plans, builds, reviews, and tests it for you.
+            </p>
+
+            <div className="wf-hero-cta">
+              <button
+                type="button"
+                className="wf-cta-pill wf-cta-lg"
+                onClick={() => onOpenWorkspace("tasks")}
+              >
+                Start a project
+                <span aria-hidden="true">→</span>
+              </button>
+              <button
+                type="button"
+                className="wf-ghost-link"
+                style={{ border: "none", background: "transparent", font: "inherit", cursor: "pointer" }}
+                onClick={() => onOpenWorkspace("team")}
+              >
+                Meet the team
+              </button>
+            </div>
           </div>
 
-          <h1 className="wf-h1">
-            Hire an <em>AI team</em> to build your project.
-          </h1>
-
-          <p className="wf-lead">
-            Give one task. A full crew of agents plans, builds, reviews, and tests it for you.
-          </p>
-
-          <div className="wf-hero-cta">
-            <button
-              type="button"
-              className="wf-cta-pill wf-cta-lg"
-              onClick={() => onOpenWorkspace("tasks")}
-            >
-              Start a project
-              <span aria-hidden="true">→</span>
-            </button>
-            <button
-              type="button"
-              className="wf-ghost-link"
-              style={{ border: "none", background: "transparent", font: "inherit", cursor: "pointer" }}
-              onClick={() => onOpenWorkspace("team")}
-            >
-              Meet the team
-            </button>
-          </div>
-
-          {/* Interactive Team Stage */}
+          {/* Interactive Team Stage filling right column */}
           <div className="wf-stage" aria-label="Interactive AI team preview">
-            <div className="wf-stage-tabs" role="tablist" aria-label="Project stages">
-              {STAGES.map((s, idx) => (
-                <button
-                  key={s.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={idx === stageIndex}
-                  className={`wf-stage-tab ${idx === stageIndex ? "wf-stage-tab-on" : ""}`}
-                  onClick={() => setStageIndex(idx)}
-                >
-                  {s.tab}
-                </button>
-              ))}
+            <div className="wf-stage-head">
+              <div className="wf-stage-tabs" role="tablist" aria-label="Project stages">
+                {STAGES.map((s, idx) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={idx === stageIndex}
+                    className={`wf-stage-tab ${idx === stageIndex ? "wf-stage-tab-on" : ""}`}
+                    onClick={() => setStageIndex(idx)}
+                  >
+                    {s.tab}
+                  </button>
+                ))}
+              </div>
+              <span
+                className={`badge ${
+                  stage.statusTone === "ok"
+                    ? "badge-ok"
+                    : stage.statusTone === "warn"
+                      ? "badge-warn"
+                      : "badge-blue"
+                }`}
+              >
+                {stage.status}
+              </span>
             </div>
 
             <div className="wf-stage-canvas">
               <div className="wf-prompt-bar">
                 <span className="wf-prompt-text">{stage.prompt}</span>
-                <span
-                  className={`badge ${
-                    stage.statusTone === "ok"
-                      ? "badge-ok"
-                      : stage.statusTone === "warn"
-                        ? "badge-warn"
-                        : "badge-blue"
-                  }`}
-                >
-                  {stage.status}
-                </span>
               </div>
 
               <div className="wf-crew-grid">
@@ -241,7 +245,7 @@ export function LandingPage({
           </div>
         </section>
 
-        {/* Quiet tool strip */}
+        {/* Full-width horizontal tools band */}
         <section id="tools" className="wf-tools" aria-label="Supported tools">
           <span className="wf-tools-label">Plug in your favorite agents</span>
           <div className="wf-tools-row">
@@ -253,14 +257,18 @@ export function LandingPage({
           </div>
         </section>
 
-        {/* Clean 2x2 Visual Showcase */}
+        {/* Full-width 4-column visual showcase */}
         <section id="team" className="wf-grid-section">
-          <h2 className="wf-h2">
-            A whole team, <em>minus</em> the chaos.
-          </h2>
+          <div className="wf-section-head">
+            <h2 className="wf-h2">
+              A whole team, <em>minus</em> the chaos.
+            </h2>
+            <p className="wf-section-sub">
+              One calm workspace to brief, supervise, and ship.
+            </p>
+          </div>
 
           <div className="wf-bento">
-            {/* Card 1 */}
             <article className="wf-card wf-card-sage">
               <div className="wf-art">
                 <div className="wf-mini-avatars">
@@ -277,11 +285,10 @@ export function LandingPage({
               </div>
             </article>
 
-            {/* Card 2 */}
             <article className="wf-card wf-card-warm">
               <div className="wf-art">
                 <div className="wf-swap">
-                  <span className="wf-chip-muted">Agent paused</span>
+                  <span className="wf-chip-muted">Paused</span>
                   <span className="wf-swap-arrow">→</span>
                   <span className="wf-chip-emerald">Backup steps in</span>
                 </div>
@@ -292,7 +299,6 @@ export function LandingPage({
               </div>
             </article>
 
-            {/* Card 3 */}
             <article className="wf-card wf-card-sky">
               <div className="wf-art">
                 <div className="wf-branches">
@@ -309,7 +315,6 @@ export function LandingPage({
               </div>
             </article>
 
-            {/* Card 4 */}
             <article className="wf-card wf-card-sand">
               <div className="wf-art">
                 <div className="wf-approve-mini">
@@ -325,15 +330,20 @@ export function LandingPage({
           </div>
         </section>
 
-        {/* Quiet Dark Final CTA */}
+        {/* Full-width split final CTA band */}
         <section className="wf-final">
-          <h2 className="wf-final-h2">
-            Ready to hire your <em>team?</em>
-          </h2>
+          <div>
+            <h2 className="wf-final-h2">
+              Ready to hire your <em>team?</em>
+            </h2>
+            <p className="wf-final-sub">
+              One task in. A full crew of agents out.
+            </p>
+          </div>
           <button
             type="button"
             className="btn btn-light btn-lg"
-            style={{ borderRadius: 999, padding: "12px 28px" }}
+            style={{ borderRadius: 999, padding: "13px 28px" }}
             onClick={() => onOpenWorkspace("tasks")}
           >
             Start a project →
@@ -342,14 +352,16 @@ export function LandingPage({
       </main>
 
       <footer className="wf-footer">
-        <span>Orbit · Relay</span>
-        <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-          {onReplayIntro && (
-            <button type="button" className="link-btn" style={{ fontSize: 12 }} onClick={onReplayIntro}>
-              Replay intro
-            </button>
-          )}
-          <span>One task. A full team of agents.</span>
+        <div className="wf-footer-inner">
+          <span>Orbit · Relay</span>
+          <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+            {onReplayIntro && (
+              <button type="button" className="link-btn" style={{ fontSize: 12 }} onClick={onReplayIntro}>
+                Replay intro
+              </button>
+            )}
+            <span>One task. A full team of agents.</span>
+          </div>
         </div>
       </footer>
     </div>
