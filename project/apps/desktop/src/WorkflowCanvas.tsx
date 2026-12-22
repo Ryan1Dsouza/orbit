@@ -113,23 +113,25 @@ export function WorkflowCanvas({
           type: MarkerType.ArrowClosed,
           color:
             edge.kind === "failover"
-              ? "#f0b865"
+              ? "#c9861f"
               : edge.kind === "correction"
-                ? "#7ab8f5"
-                : "#7ce3c1",
+                ? "#1e5d9e"
+                : "#0e7454",
         },
         style: {
           stroke:
             edge.kind === "failover"
-              ? "#f0b865"
+              ? "#c9861f"
               : edge.kind === "correction"
-                ? "#7ab8f5"
-                : "#4a617a",
+                ? "#1e5d9e"
+                : "#8e887b",
           strokeWidth: edge.kind === "next" ? 1.8 : 2,
           strokeDasharray: edge.kind === "correction" ? "5 4" : undefined,
         },
-        labelStyle: { fill: "#c6d3e1", fontSize: 10.5, fontWeight: 600 },
-        labelBgStyle: { fill: "#131922", fillOpacity: 0.9 },
+        labelStyle: { fill: "#171612", fontSize: 10.5, fontWeight: 600 },
+        labelBgStyle: { fill: "#ffffff", fillOpacity: 0.94, stroke: "rgba(23, 22, 18, 0.14)" },
+        labelBgPadding: [6, 3],
+        labelBgBorderRadius: 6,
       })),
     [graph.edges],
   );
@@ -147,7 +149,7 @@ export function WorkflowCanvas({
         proOptions={{ hideAttribution: true }}
         onNodeClick={(_event, node) => onSelectNode(node.id)}
       >
-        <Background color="#243043" gap={18} size={1} />
+        <Background color="#d9d4c7" gap={18} size={1} />
         <Controls showInteractive={false} />
       </ReactFlow>
     </div>

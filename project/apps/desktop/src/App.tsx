@@ -40,10 +40,12 @@ import {
   type ApprovedRunnerId,
   type ApprovedRunnerSpec,
 } from "./projectGuard";
+import { LandingPage } from "./LandingPage";
+import { OrbitIntro } from "./OrbitIntro";
 import { TerminalPanel, type PtySessionInfo } from "./TerminalPanel";
 import { WorkflowCanvas } from "./WorkflowCanvas";
 
-type ViewId = "tasks" | "team" | "history";
+type ViewId = "landing" | "tasks" | "team" | "history";
 
 const EXAMPLE_WORKSPACE_TASK =
   "Create a tiny integer-cents discount module `discount.mjs` exporting `finalTotalCents(totalCents, discountCents)` and a matching `discount.test.mjs` using `node:test` testing (6000,1500)=4500, (5000,5000)=0, and (5000,0)=5000.";
@@ -149,7 +151,29 @@ export function App() {
   const mountedRef = useRef(true);
   const projectGuardRef = useRef(new ProjectScopeGuard());
   const approveInFlightRef = useRef(false);
-  const [view, setView] = useState<ViewId>("tasks");
+  const [view, setView] = useState<ViewId>(() => (isTauri() ? "tasks" : "landing"));
+  const [showIntro, setShowIntro] = useState<boolean>(() => !isTauri());
+  const [theme, setTheme] = useState<"light" | "dark">(() => {
+    try {
+      const saved = window.localStorage.getItem("orbit-theme");
+      return saved === "dark" ? "dark" : "light";
+    } catch {
+      return "light";
+    }
+  });
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      window.localStorage.setItem("orbit-theme", theme);
+    } catch {
+      // ignore storage restrictions
+    }
+  }, [theme]);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === "light" ? "dark" : "light"));
+  }, []);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [showFlowInDrawer, setShowFlowInDrawer] = useState(false);
   const [showFileTree, setShowFileTree] = useState(true);
@@ -1853,42 +1877,81 @@ export function App() {
     [roleStatus],
   );
 
+  if (view === "landing") {
+    return (
+      <>
+        {showIntro && <OrbitIntro onComplete={() => setShowIntro(false)} />}
+        <LandingPage
+          inTauri={inTauri}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onReplayIntro={() => setShowIntro(true)}
+          onOpenWorkspace={(nextView) => setView(nextView ?? "tasks")}
+        />
+      </>
+    );
+  }
+
   return (
     <div className="app">
       <header className="topbar">
-        <div className="brand">
-          <span className="brand-mark">R</span>
-          <span>Relay</span>
-        </div>
-
-        <nav className="nav" aria-label="Primary">
-          {([["tasks", "Tasks"], ["team", "Team"], ["history", "History"]] as Array<[ViewId, string]>).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              className={`nav-item ${view === id ? "nav-item-active" : ""}`}
-              onClick={() => setView(id)}
-            >
-              {label}
-            </button>
-          ))}
-        </nav>
-
-        <div className="topbar-right">
-          <span className="status-chip">
-            <span className={`dot ${!inTauri || reconnecting ? "dot-amber" : worker?.state === "running" ? "dot-green" : "dot-amber"}`} />
-            {!inTauri ? "Preview" : reconnecting ? "Reconnecting..." : worker?.state === "running" ? "Ready" : "Starting"}
-          </span>
-          <button type="button" className="btn btn-ghost" onClick={() => setSettingsOpen(true)}>
-            Settings
+        <div className="topbar-inner">
+          <button
+            type="button"
+            className="brand"
+            onClick={() => setView("landing")}
+            title="View Relay overview"
+          >
+            <span className="brand-mark">R</span>
+            <span>Relay</span>
           </button>
+
+          <nav className="nav" aria-label="Primary">
+            {([["tasks", "Tasks"], ["team", "Team"], ["history", "History"]] as Array<[ViewId, string]>).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                className={`nav-item ${view === id ? "nav-item-active" : ""}`}
+                onClick={() => setView(id)}
+              >
+                {label}
+              </button>
+            ))}
+          </nav>
+
+          <div className="topbar-right">
+            <button type="button" className="btn btn-ghost" onClick={() => setView("landing")}>
+              Overview
+            </button>
+            <button
+              type="button"
+              className="theme-toggle"
+              onClick={toggleTheme}
+              aria-label={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
+              title={`Switch to ${theme === "light" ? "dark" : "light"} mode`}
+            >
+              {theme === "light" ? "☾" : "☀"}
+            </button>
+            <span className="status-chip">
+              <span className={`dot ${!inTauri || reconnecting ? "dot-amber" : worker?.state === "running" ? "dot-green" : "dot-amber"}`} />
+              {!inTauri ? "Preview" : reconnecting ? "Reconnecting..." : worker?.state === "running" ? "Ready" : "Starting"}
+            </span>
+            <button type="button" className="btn btn-ghost" onClick={() => setSettingsOpen(true)}>
+              Settings
+            </button>
+          </div>
         </div>
       </header>
 
-      <main className="canvas">
+      <main className={`canvas ${view === "history" ? "canvas-narrow" : ""}`}>
         {!inTauri && (
-          <div className="notice notice-warn">
-            <strong>Preview mode.</strong> Run <code>pnpm desktop</code> to use native folder pickers, local models, and real tests.
+          <div className="notice notice-warn notice-inline">
+            <span>
+              <strong>Preview mode.</strong> Run <code>pnpm desktop</code> to enable native folder pickers, local models, and real tests.
+            </span>
+            <button type="button" className="link-btn" onClick={() => setView("landing")}>
+              Back to overview
+            </button>
           </div>
         )}
 
@@ -2069,7 +2132,9 @@ export function App() {
               </div>
             )}
 
-            {ptySessions.length > 0 && (
+            <div className="workspace-grid">
+              <div className="workspace-main">
+                {ptySessions.length > 0 && (
               <div className="section" style={{ marginBottom: 10 }}>
                 <div className="diff-head" style={{ marginBottom: 4 }}>
                   <strong style={{ fontSize: 13 }}>Employee terminals ({ptySessions.filter((s) => s.isLive).length} live)</strong>
@@ -2103,47 +2168,6 @@ export function App() {
                     />
                   );
                 })()}
-              </div>
-            )}
-
-            {managedSessions.length > 0 && (
-              <div className="card-list">
-                {managedSessions.slice(0, 4).map((s) => {
-                  const sid = String(s.id);
-                  return (
-                    <div key={sid} className="kv-row" style={{ padding: "8px 0" }}>
-                      <div>
-                        <span className="kv-key">{String(s.role)} · {String(s.provider)}</span>{" "}
-                        <span className="badge">{String(s.status)}</span>
-                      </div>
-                      <div style={{ display: "flex", gap: 6 }}>
-                        <button type="button" className="btn btn-ghost" onClick={() => void handleSessionAction("pause", sid)}>Pause</button>
-                        <button type="button" className="btn btn-ghost" onClick={() => void handleSessionAction("takeover", sid)}>Takeover</button>
-                        <button type="button" className="btn btn-ghost" onClick={() => void handleSessionAction("resume", sid)}>Resume</button>
-                        <button type="button" className="btn btn-ghost" onClick={() => void handleSessionAction("stop", sid)}>Stop</button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-
-            {activeProject && projectScan && showFileTree && (
-              <div className="file-tree">
-                <div className="file-tree-row" style={{ fontWeight: 600, color: "var(--text)" }}>
-                  <span>{projectScan.fileCount} file(s) scanned · {projectScan.excludedSecretsCount} secret file(s) excluded</span>
-                  <span>{projectScan.totalBytes} B</span>
-                </div>
-                {projectScan.files.length === 0 ? (
-                  <div className="hint">Empty folder — describe what to build below and Relay will propose new files for your approval.</div>
-                ) : (
-                  projectScan.files.map((f) => (
-                    <div key={f.relPath} className="file-tree-row">
-                      <span>{f.relPath}</span>
-                      <span>{f.size} B</span>
-                    </div>
-                  ))
-                )}
               </div>
             )}
 
@@ -2496,103 +2520,6 @@ export function App() {
               </div>
             )}
 
-            {/* External MCP Review Shares & Findings (Claude Desktop Free — least privilege) */}
-            <div className="mcp-card" style={{ marginTop: 10 }}>
-              <div className="diff-head" style={{ flexWrap: "wrap", gap: 6 }}>
-                <div>
-                  <strong>External MCP reviews ({reviewShares.filter((s) => s.status === "pending").length} pending · {reviewFindings.length} finding(s))</strong>
-                  <div className="hint">Review-only snapshots — external findings NEVER count as test execution or merge approval.</div>
-                </div>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <button type="button" className="btn btn-ghost" onClick={() => void refreshReviews()}>
-                    Refresh
-                  </button>
-                  <button type="button" className="btn" onClick={() => void handleCreateSyntheticReviewShare()}>
-                    Synthetic review example
-                  </button>
-                </div>
-              </div>
-              {reviewShares.slice(0, 4).map((sh) => (
-                <div key={sh.id} className="kv-row" style={{ padding: "6px 0" }}>
-                  <div>
-                    <span className="kv-key">{sh.title}</span>{" "}
-                    <span className="mono hint" style={{ fontSize: 11 }}>{sh.id} · rev {sh.revisionHash.slice(0, 10)}</span>{" "}
-                    <span className={`badge ${sh.status === "reviewed" ? "badge-ok" : sh.status === "pending" ? "badge-warn" : "badge-err"}`}>
-                      {sh.status}
-                    </span>
-                  </div>
-                  {sh.status === "pending" && (
-                    <button type="button" className="btn btn-ghost" onClick={() => void handleRevokeReviewShare(sh.id, sh.projectRoot)}>
-                      Revoke
-                    </button>
-                  )}
-                </div>
-              ))}
-              {reviewFindings.slice(0, 5).map((rf) => (
-                <div key={rf.id} className="notice notice-warn" style={{ marginTop: 6, fontSize: 12.5 }}>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                    <span className="badge">
-                      {rf.isClaudeClient
-                        ? `Self-reported: ${rf.reviewerClient} (unverified)`
-                        : `Generic MCP (unverified: ${rf.reviewerClient})`}
-                    </span>
-                    <span className="badge badge-warn">REVIEW ONLY · not test execution</span>
-                    <strong>{rf.verdict.replace(/_/g, " ")}</strong>
-                    <span className="mono hint" style={{ fontSize: 11 }}>rev {rf.revisionHash.slice(0, 10)}</span>
-                  </div>
-                  <div style={{ marginTop: 4 }}>{rf.summary}</div>
-                </div>
-              ))}
-            </div>
-
-            {/* IDE-Initiated Scoped MCP Tasks (Antigravity IDE without agy acp) */}
-            <div className="mcp-card" style={{ marginTop: 10 }}>
-              <div className="diff-head" style={{ flexWrap: "wrap", gap: 6 }}>
-                <div>
-                  <strong>IDE-initiated MCP tasks ({ideShares.filter((s) => s.status === "pending").length} pending · {ideProposals.length} proposal(s))</strong>
-                  <div className="hint">
-                    {acpStatus?.status === "available"
-                      ? "Managed `agy acp` available (autonomous)"
-                      : "Client-initiated mode (`agy` not on PATH; IDE launcher is NOT ACP)"}
-                  </div>
-                </div>
-                <div style={{ display: "flex", gap: 6 }}>
-                  <button type="button" className="btn btn-ghost" onClick={() => void refreshIdeMcp()}>Refresh</button>
-                  <button type="button" className="btn" onClick={() => void handleShareIdeTask(false)} disabled={!activeProject || !goal.trim()}>
-                    Share goal for IDE
-                  </button>
-                  <button type="button" className="btn" onClick={() => void handleShareIdeTask(true)}>
-                    Synthetic IDE task
-                  </button>
-                </div>
-              </div>
-              {ideShares.slice(0, 3).map((s) => (
-                <div key={s.id} className="kv-row" style={{ padding: "5px 0" }}>
-                  <div>
-                    <span className="kv-key">{s.title}</span>{" "}
-                    <span className="mono hint" style={{ fontSize: 11 }}>{s.id} · rev {s.revisionHash.slice(0, 10)}</span>{" "}
-                    <span className={`badge ${s.status === "pending" ? "badge-warn" : s.status === "proposal_received" ? "badge-ok" : "badge-err"}`}>{s.status}</span>
-                  </div>
-                  {s.status === "pending" && (
-                    <button type="button" className="btn btn-ghost" onClick={() => void workerCall("ide.share.revoke", { shareId: s.id, projectRoot: s.projectRoot }).then(() => refreshIdeMcp())}>
-                      Revoke
-                    </button>
-                  )}
-                </div>
-              ))}
-              {ideProposals.slice(0, 3).map((p) => (
-                <div key={p.id} className="kv-row" style={{ padding: "6px 0" }}>
-                  <div>
-                    <span className="badge badge-warn">awaiting approval</span>{" "}
-                    <strong>{p.clientName}</strong> · {p.proposedFiles.length} file(s) — {p.summary}
-                  </div>
-                  <button type="button" className="btn btn-primary" onClick={() => void handleLoadIdeProposal(p)} disabled={!activeProject}>
-                    Preview diff
-                  </button>
-                </div>
-              ))}
-            </div>
-
             {/* Real Test Execution & Repair Summary */}
             {repairResult && (
                 <div
@@ -2679,6 +2606,197 @@ export function App() {
                     ))}
                   </div>
                 )}
+              </div>
+
+              <aside className="workspace-rail" aria-label="Workspace context">
+                <div className="rail-card">
+                  <div className="rail-title">
+                    <span>Workspace snapshot</span>
+                    <span className={`badge ${activeProject ? "badge-ok" : ""}`}>
+                      {activeProject ? "Scoped" : "Sandbox"}
+                    </span>
+                  </div>
+                  <div className="rail-stat-grid">
+                    <div className="rail-stat">
+                      <span className="rail-stat-val">{projectScan?.fileCount ?? 0}</span>
+                      <span className="rail-stat-lbl">Files scanned</span>
+                    </div>
+                    <div className="rail-stat">
+                      <span className="rail-stat-val">{projectScan?.excludedSecretsCount ?? 0}</span>
+                      <span className="rail-stat-lbl">Secrets excluded</span>
+                    </div>
+                    <div className="rail-stat">
+                      <span className="rail-stat-val">{projectMemory.length}</span>
+                      <span className="rail-stat-lbl">Memory items</span>
+                    </div>
+                    <div className="rail-stat">
+                      <span className="rail-stat-val">
+                        {reviewShares.filter((s) => s.status === "pending").length + ideShares.filter((s) => s.status === "pending").length}
+                      </span>
+                      <span className="rail-stat-lbl">Pending MCP</span>
+                    </div>
+                  </div>
+                  <div className="hint" style={{ fontSize: 12 }}>
+                    {activeProject
+                      ? "Changes stay gated behind diff review and real host tests."
+                      : "Inline mode runs synthetic checks without touching disk."}
+                  </div>
+                </div>
+
+                {activeProject && projectScan && showFileTree && (
+                  <div className="file-tree">
+                    <div className="file-tree-row" style={{ fontWeight: 650, color: "var(--text)" }}>
+                      <span>{projectScan.fileCount} file(s) · {projectScan.excludedSecretsCount} secret(s) excluded</span>
+                      <span>{projectScan.totalBytes} B</span>
+                    </div>
+                    {projectScan.files.length === 0 ? (
+                      <div className="hint">Empty folder — describe what to build and Relay will propose new files for your approval.</div>
+                    ) : (
+                      projectScan.files.map((f) => (
+                        <div key={f.relPath} className="file-tree-row">
+                          <span>{f.relPath}</span>
+                          <span>{f.size} B</span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+
+                {managedSessions.length > 0 && (
+                  <div className="rail-card">
+                    <div className="rail-title">
+                      <span>Managed sessions</span>
+                      <span className="badge">{managedSessions.length}</span>
+                    </div>
+                    <div>
+                      {managedSessions.slice(0, 4).map((s) => {
+                        const sid = String(s.id);
+                        return (
+                          <div key={sid} className="kv-row" style={{ flexDirection: "column", alignItems: "flex-start", gap: 6 }}>
+                            <div style={{ display: "flex", justifyContent: "space-between", width: "100%", alignItems: "center" }}>
+                              <span className="kv-key">{String(s.role)} · {String(s.provider)}</span>
+                              <span className="badge">{String(s.status)}</span>
+                            </div>
+                            <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                              <button type="button" className="btn btn-ghost" onClick={() => void handleSessionAction("pause", sid)}>Pause</button>
+                              <button type="button" className="btn btn-ghost" onClick={() => void handleSessionAction("takeover", sid)}>Takeover</button>
+                              <button type="button" className="btn btn-ghost" onClick={() => void handleSessionAction("resume", sid)}>Resume</button>
+                              <button type="button" className="btn btn-ghost" onClick={() => void handleSessionAction("stop", sid)}>Stop</button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* External MCP Review Shares & Findings (Claude Desktop Free — least privilege) */}
+                <div className="mcp-card">
+                  <div className="diff-head" style={{ gap: 6 }}>
+                    <div>
+                      <strong style={{ fontSize: 13 }}>External MCP reviews</strong>
+                      <div className="hint" style={{ fontSize: 11.5 }}>
+                        {reviewShares.filter((s) => s.status === "pending").length} pending · {reviewFindings.length} finding(s) · review only
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", gap: 4 }}>
+                      <button type="button" className="btn btn-ghost" onClick={() => void refreshReviews()}>
+                        Refresh
+                      </button>
+                    </div>
+                  </div>
+                  <button type="button" className="btn" onClick={() => void handleCreateSyntheticReviewShare()}>
+                    Synthetic review example
+                  </button>
+                  {reviewShares.slice(0, 4).map((sh) => (
+                    <div key={sh.id} className="kv-row" style={{ padding: "6px 0" }}>
+                      <div style={{ minWidth: 0 }}>
+                        <div className="kv-key" style={{ fontSize: 12 }}>{sh.title}</div>
+                        <div className="mono hint" style={{ fontSize: 10.5 }}>{sh.id} · {sh.revisionHash.slice(0, 8)}</div>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                        <span className={`badge ${sh.status === "reviewed" ? "badge-ok" : sh.status === "pending" ? "badge-warn" : "badge-err"}`}>
+                          {sh.status}
+                        </span>
+                        {sh.status === "pending" && (
+                          <button type="button" className="btn btn-ghost" onClick={() => void handleRevokeReviewShare(sh.id, sh.projectRoot)}>
+                            Revoke
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                  {reviewFindings.slice(0, 3).map((rf) => (
+                    <div key={rf.id} className="notice notice-warn" style={{ fontSize: 12 }}>
+                      <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center", marginBottom: 4 }}>
+                        <span className="badge">
+                          {rf.isClaudeClient
+                            ? `Reported: ${rf.reviewerClient}`
+                            : `Generic MCP: ${rf.reviewerClient}`}
+                        </span>
+                        <span className="badge badge-warn">REVIEW ONLY</span>
+                      </div>
+                      <strong>{rf.verdict.replace(/_/g, " ")}</strong> — {rf.summary}
+                    </div>
+                  ))}
+                </div>
+
+                {/* IDE-Initiated Scoped MCP Tasks (Antigravity IDE without agy acp) */}
+                <div className="mcp-card">
+                  <div className="diff-head" style={{ gap: 6 }}>
+                    <div>
+                      <strong style={{ fontSize: 13 }}>IDE-initiated MCP tasks</strong>
+                      <div className="hint" style={{ fontSize: 11.5 }}>
+                        {ideShares.filter((s) => s.status === "pending").length} pending · {ideProposals.length} proposal(s)
+                      </div>
+                    </div>
+                    <button type="button" className="btn btn-ghost" onClick={() => void refreshIdeMcp()}>
+                      Refresh
+                    </button>
+                  </div>
+                  <div className="hint" style={{ fontSize: 11.5 }}>
+                    {acpStatus?.status === "available"
+                      ? "Managed `agy acp` available (autonomous)"
+                      : "Client-initiated mode (`agy` not on PATH; IDE launcher is NOT ACP)"}
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    <button type="button" className="btn" onClick={() => void handleShareIdeTask(false)} disabled={!activeProject || !goal.trim()}>
+                      Share goal
+                    </button>
+                    <button type="button" className="btn" onClick={() => void handleShareIdeTask(true)}>
+                      Synthetic task
+                    </button>
+                  </div>
+                  {ideShares.slice(0, 3).map((s) => (
+                    <div key={s.id} className="kv-row" style={{ padding: "5px 0" }}>
+                      <div style={{ minWidth: 0 }}>
+                        <div className="kv-key" style={{ fontSize: 12 }}>{s.title}</div>
+                        <div className="mono hint" style={{ fontSize: 10.5 }}>{s.id} · {s.revisionHash.slice(0, 8)}</div>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                        <span className={`badge ${s.status === "pending" ? "badge-warn" : s.status === "proposal_received" ? "badge-ok" : "badge-err"}`}>{s.status}</span>
+                        {s.status === "pending" && (
+                          <button type="button" className="btn btn-ghost" onClick={() => void workerCall("ide.share.revoke", { shareId: s.id, projectRoot: s.projectRoot }).then(() => refreshIdeMcp())}>
+                            Revoke
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                  {ideProposals.slice(0, 3).map((p) => (
+                    <div key={p.id} className="kv-row" style={{ flexDirection: "column", alignItems: "flex-start", gap: 6 }}>
+                      <div style={{ fontSize: 12 }}>
+                        <span className="badge badge-warn">awaiting approval</span>{" "}
+                        <strong>{p.clientName}</strong> · {p.proposedFiles.length} file(s) — {p.summary}
+                      </div>
+                      <button type="button" className="btn btn-primary" onClick={() => void handleLoadIdeProposal(p)} disabled={!activeProject}>
+                        Preview diff
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </aside>
+            </div>
               </>
             )}
 
@@ -2815,10 +2933,11 @@ export function App() {
                   )}
                 </div>
 
-                {/* Claude Desktop MCP Reviewer — directly visible under Team */}
+                {/* Claude Desktop & Antigravity IDE MCP — side-by-side grid */}
                 <div className="section">
-                  <h2 className="section-title">3. Claude Desktop (MCP Reviewer)</h2>
-                  <div className="mcp-card">
+                  <h2 className="section-title">3. Client-initiated MCP integrations</h2>
+                  <div className="team-grid">
+                    <div className="mcp-card">
                     <div className="diff-head">
                       <div>
                         <strong>Claude Desktop · Client-initiated MCP</strong>
@@ -2876,8 +2995,8 @@ export function App() {
                       </>
                     )}
                   </div>
-                  {agyConfigPreview && (
-                    <div className="mcp-card" style={{ marginTop: 10 }}>
+                    {agyConfigPreview && (
+                      <div className="mcp-card">
                       <div className="diff-head" style={{ flexWrap: "wrap", gap: 6 }}>
                         <div>
                           <strong>Antigravity IDE · Client-initiated MCP (`--mode=ide-scoped`)</strong>
@@ -2904,8 +3023,9 @@ export function App() {
                           {copiedKey === "agy-mcp" ? "Copied Antigravity MCP preview" : "Copy Antigravity MCP config preview"}
                         </button>
                       </div>
-                    </div>
-                  )}
+                      </div>
+                    )}
+                  </div>
                 </div>
                 {/* Terminal & MCP Adapters Matrix */}
                 {extCliItems.length > 0 && (
