@@ -2,6 +2,15 @@
 
 Relay helps developers resume interrupted AI coding workflows across tools and verify changes with independent deterministic tests.
 
+## Team Members
+
+| Member | Name |
+|---|---|
+| Member 1 | Ryan David Dsouza |
+| Member 2 | Kevin John Lewis |
+| Member 3 | Dhanush Manu |
+| Member 4 | Nihash Leon |
+
 ## What runs today (Stages 0–7 implemented locally)
 
 - **Stage 1 — Connect**: Tauri Rust host spawns and manages a Node.js TypeScript worker over JSON-RPC stdio, runs safe PATH discovery (including Windows `.cmd` shims) for OpenCode, Codex, `agy`, Ollama, and Claude CLI, and distinguishes Claude Desktop and Antigravity IDE separately.
