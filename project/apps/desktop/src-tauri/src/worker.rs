@@ -768,12 +768,31 @@ impl WorkerManager {
             | "parallel.cancel"
             | "parallel.merge"
             | "team.history"
-            | "events.list" => Duration::from_secs(10),
+            | "events.list"
+            | "project.list"
+            | "project.get"
+            | "project.diff"
+            | "project.pause"
+            | "project.cancel"
+            | "project.answer"
+            | "project.changeContract"
+            | "employees.save"
+            | "employees.remove"
+            | "employees.settings"
+            | "brain.get"
+            | "brain.save" => Duration::from_secs(10),
+            // These return once work has been handed to the background; progress arrives as events.
+            "project.start" | "project.approve" | "project.resume" | "project.merge" | "project.planRequest" | "project.importPlan" | "employees.list" | "brain.health" => {
+                Duration::from_secs(45)
+            }
+            "employees.discover" => Duration::from_secs(60),
+            "brain.test" => Duration::from_secs(190),
             "groq.checkModels" => Duration::from_secs(15),
             "opencode.checkAvailability" => Duration::from_secs(45),
             "workspace.runTests" => Duration::from_secs(65),
             "workspace.applyAndRepair" | "team.recover" | "acp.dispatch" | "externalCli.run" | "workflow.run" | "draft.generate" => Duration::from_secs(90),
             "team.run" | "parallel.run" => Duration::from_secs(240),
+            "employees.benchmark" => Duration::from_secs(280),
             _ => return Err(format!("Disallowed worker method: {method}")),
         };
         let need_ping = {

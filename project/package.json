@@ -6,6 +6,8 @@
   "scripts": {
     "build": "turbo run build",
     "test": "turbo run test",
+    "kaggle:export": "pnpm --filter @relay/orchestrator build && node apps/orchestrator/dist/kaggleTools.js export",
+    "kaggle:check": "pnpm --filter @relay/orchestrator build && node apps/orchestrator/dist/kaggleTools.js check",
     "desktop": "pnpm --filter @relay/orchestrator build && pnpm --filter @relay/desktop exec tauri dev"
   },
   "devDependencies": {

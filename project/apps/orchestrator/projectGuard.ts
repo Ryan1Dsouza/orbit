@@ -261,3 +261,132 @@ export function buildApprovedTestPayload(
     label: "node --test",
   };
 }
+
+export function stripMatchingQuotes(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
+/**
+ * Validates a user-entered absolute folder path (Windows drive, UNC, extended-length \\?\, or POSIX).
+ * Accepts surrounding quotes from Windows "Copy as path" and rejects relative or malformed paths.
+ */
+export function validateAbsoluteFolderPath(
+  raw: string,
+): { ok: true; path: string } | { ok: false; reason: string } {
+  const cleaned = stripMatchingQuotes(raw);
+  if (!cleaned) {
+    return { ok: false, reason: "Enter an absolute folder path (for example, C:\\Projects\\my-app)." };
+  }
+  if (/[\x00-\x1f]/.test(cleaned)) {
+    return { ok: false, reason: "Folder path contains invalid control characters." };
+  }
+
+  let remainder = "";
+  if (/^\\\\\?\\[A-Za-z]:[\\/]/.test(cleaned)) {
+    remainder = cleaned.slice(7);
+  } else if (/^\\\\[^\\/\s]+[\\/][^\\/\s]+/.test(cleaned)) {
+    remainder = cleaned.replace(/^\\\\[^\\/\s]+[\\/][^\\/\s]+/, "");
+  } else if (/^[A-Za-z]:[\\/]/.test(cleaned)) {
+    remainder = cleaned.slice(3);
+  } else if (cleaned.startsWith("/")) {
+    remainder = cleaned.slice(1);
+  } else {
+    return {
+      ok: false,
+      reason: `Path must be absolute (start with a drive letter like C:\\, UNC \\\\server\\share, or /). Got: "${cleaned}".`,
+    };
+  }
+
+  if (/[<>:"|?*]/.test(remainder)) {
+    return { ok: false, reason: "Folder path contains invalid characters (< > : \" | ? *)." };
+  }
+
+  return { ok: true, path: cleaned };
+}
+
+/**
+ * Validates a new project folder name (single segment only, no traversal or Windows-reserved chars).
+ */
+export function validateProjectFolderName(
+  raw: string,
+): { ok: true; name: string } | { ok: false; reason: string } {
+  const name = raw.trim();
+  if (!name) {
+    return { ok: false, reason: "Enter a project folder name." };
+  }
+  if (name === "." || name === "..") {
+    return { ok: false, reason: 'Project folder name cannot be "." or "..".' };
+  }
+  if (/[\\/]/.test(name)) {
+    return { ok: false, reason: "Project folder name cannot contain path separators (/ or \\)." };
+  }
+  if (/[\x00-\x1f<>:"|?*]/.test(name)) {
+    return { ok: false, reason: "Project folder name contains invalid characters." };
+  }
+  if (/[. ]$/.test(name)) {
+    return { ok: false, reason: "Project folder name cannot end with a dot or space." };
+  }
+  return { ok: true, name };
+}
+
+export type FolderPickerKind = "open" | "parent";
+
+export interface FolderPickerTicket {
+  seq: number;
+  kind: FolderPickerKind;
+  projectGeneration: number;
+}
+
+/**
+ * Coordinates native folder picker invocations so:
+ * 1. Only one OS dialog can be in flight at a time (prevents duplicate dialogs).
+ * 2. Manual Open/Create invalidates any pending/stuck dialog response so late callbacks cannot overwrite state.
+ */
+export class FolderPickerGuard {
+  private nextSeq = 1;
+  private activeSeq: number | null = null;
+  private activeKind: FolderPickerKind | null = null;
+  private invalidatedBelowSeq = 0;
+
+  begin(kind: FolderPickerKind, projectGeneration: number): FolderPickerTicket | null {
+    if (this.activeSeq !== null) return null;
+    const seq = this.nextSeq++;
+    this.activeSeq = seq;
+    this.activeKind = kind;
+    return { seq, kind, projectGeneration };
+  }
+
+  isActive(): boolean {
+    return this.activeSeq !== null;
+  }
+
+  getActiveKind(): FolderPickerKind | null {
+    return this.activeKind;
+  }
+
+  invalidatePending(): void {
+    this.invalidatedBelowSeq = this.nextSeq;
+  }
+
+  isCurrent(ticket: FolderPickerTicket, currentProjectGeneration: number): boolean {
+    return (
+      ticket.seq >= this.invalidatedBelowSeq &&
+      ticket.seq === this.activeSeq &&
+      ticket.projectGeneration === currentProjectGeneration
+    );
+  }
+
+  finish(ticket: FolderPickerTicket): void {
+    if (this.activeSeq === ticket.seq) {
+      this.activeSeq = null;
+      this.activeKind = null;
+    }
+  }
+}

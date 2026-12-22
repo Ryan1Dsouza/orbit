@@ -90,6 +90,7 @@ import {
   type TeamEvent,
   type TeamRunnerOptions,
 } from "./teamEngine.js";
+import { createProjectServices } from "./projectRpc.js";
 import { checkActionApproval, verifyShippingResponse } from "./verifier.js";
 import {
   buildDefaultShippingDemoGraph,
@@ -252,6 +253,25 @@ export function createWorkerHandler(options: WorkerHandlerOptions = {}) {
     },
   });
 
+  // Created on first use so requests that never touch projects do not open the database.
+  let projectServices: ReturnType<typeof createProjectServices> | null = null;
+  const getProjectServices = () =>
+    (projectServices ??= createProjectServices({
+      store: getStore(),
+      orchestrator: teamOrchestrator,
+      opencodeRunner: options.teamOptions?.opencodeRunner ?? runner,
+      externalCliRunner: options.teamOptions?.externalCliRunner ?? externalCliRunner,
+      fetchFn: options.teamOptions?.fetchFn ?? options.ollamaOptions?.fetchFn,
+      ollamaBaseUrl: options.teamOptions?.ollamaBaseUrl ?? options.ollamaOptions?.baseUrl,
+      loaderOptions: options.teamOptions?.loaderOptions,
+      onEvent: (msg) =>
+        options.onNotification?.({
+          jsonrpc: "2.0",
+          method: "team_event",
+          params: { type: "project_message", runId: msg.runId, timestamp: msg.createdAt, projectMessage: msg },
+        } as unknown as JsonRpcNotification),
+    }));
+
   const ollamaRunner =
     options.ollamaRunner ??
     new OllamaRunner({
@@ -349,6 +369,7 @@ export function createWorkerHandler(options: WorkerHandlerOptions = {}) {
     ollamaRunner.cancelAll();
     teamOrchestrator.cancelAll();
     parallelRunner.cancelAll();
+    projectServices?.runner.interruptAll();
   };
 
   const handleSyncRequest = (
@@ -1524,6 +1545,12 @@ export function createWorkerHandler(options: WorkerHandlerOptions = {}) {
     }
 
     try {
+      if (/^(?:project|employees|brain)\./.test(parsed.method)) {
+        const services = getProjectServices();
+        if (services.handles(parsed.method)) {
+          return successResponse(parsed.id, await services.handle(parsed.method, parsed.params));
+        }
+      }
       if (parsed.method === "providers.probe") {
         if (!validateEmptyParams(parsed.params)) {
           return errorResponse(

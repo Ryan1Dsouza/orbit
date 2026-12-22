@@ -1,0 +1,215 @@
+{
+  "formatId": "94c5fa272b81e0d9",
+  "limits": {
+    "tries": 3,
+    "planTokens": 4000,
+    "sizeTokens": 200,
+    "repairTokens": 500,
+    "defaultTasks": 4,
+    "maxTasks": 8,
+    "notAPart": "test|doc|valid|respons|style|design"
+  },
+  "schemas": {
+    "plan": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "objective": {
+          "type": "string"
+        },
+        "decisions": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "contracts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "api",
+                  "module",
+                  "data",
+                  "other"
+                ]
+              },
+              "items": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "input": {
+                      "type": "string"
+                    },
+                    "output": {
+                      "type": "string"
+                    },
+                    "errors": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "name",
+                    "input",
+                    "output",
+                    "errors"
+                  ],
+                  "additionalProperties": false
+                }
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "kind",
+              "items"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "tasks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "description": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              },
+              "files": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "dependsOn": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "contracts": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "acceptance": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "complexity": {
+                "type": "string",
+                "enum": [
+                  "small",
+                  "medium",
+                  "large"
+                ]
+              },
+              "employeeId": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "title",
+              "description",
+              "role",
+              "files",
+              "dependsOn",
+              "contracts",
+              "acceptance",
+              "complexity"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "launch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "objective",
+        "decisions",
+        "contracts",
+        "tasks",
+        "launch"
+      ],
+      "additionalProperties": false
+    },
+    "size": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "userInterface": {
+          "type": "boolean"
+        },
+        "server": {
+          "type": "boolean"
+        },
+        "storage": {
+          "type": "boolean"
+        },
+        "otherParts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "userInterface",
+        "server",
+        "storage",
+        "otherParts"
+      ],
+      "additionalProperties": false
+    },
+    "repair": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "taskId": {
+          "type": "string"
+        },
+        "instruction": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "taskId",
+        "instruction"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,6 +14,32 @@ import {
   type ProjectMemoryStatus,
   type StoredProjectMemory,
 } from "./projectMemory.js";
+
+export interface TeamBusMessage {
+  seq: number;
+  runId: string;
+  type: string;
+  sender: string;
+  recipient: string;
+  taskId: string | null;
+  body: string;
+  data?: unknown;
+  createdAt: string;
+}
+
+export interface EmployeeOutcome {
+  employeeId: string;
+  runId: string;
+  taskId: string;
+  role: string;
+  language: string;
+  passed: boolean;
+  failureKind: string | null;
+  repairs: number;
+  latencyMs: number;
+  source: "project" | "benchmark";
+  createdAt: string;
+}
 
 export interface StoredSession {
   id: string;
@@ -240,15 +266,40 @@ export class RelayStore {
     if (dbPath !== ":memory:") {
       mkdirSync(path.dirname(dbPath), { recursive: true });
     }
-    this.db = new DatabaseSync(dbPath);
-    this.db.exec("PRAGMA journal_mode = WAL;");
+    // The desktop worker and each MCP client open this file from separate processes. Wait for a
+    // concurrent writer instead of failing at once with "database is locked" (the default is 0 ms).
+    this.db = new DatabaseSync(dbPath, { timeout: 5_000 });
+    this.enableWal();
     this.db.exec("PRAGMA foreign_keys = ON;");
-    this.migrate();
+    // One process migrates at a time; the others wait here and then find the schema in place.
+    this.db.exec("BEGIN IMMEDIATE;");
+    try {
+      this.migrate();
+      this.db.exec("COMMIT;");
+    } catch (err) {
+      this.db.exec("ROLLBACK;");
+      throw err;
+    }
+  }
+
+  /** SQLite does not apply the busy timeout to the switch into WAL, so retry it here. */
+  private enableWal(): void {
+    const deadline = Date.now() + 5_000;
+    for (;;) {
+      try {
+        this.db.exec("PRAGMA journal_mode = WAL;");
+        return;
+      } catch (err) {
+        if (Date.now() >= deadline || !/locked|busy/i.test(err instanceof Error ? err.message : "")) throw err;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+      }
+    }
   }
 
   private nextId(prefix: string): string {
     this.seq += 1;
-    return `${prefix}-${Date.now()}-${this.seq}`;
+    // The counter is per process, so the random part is what keeps ids unique between processes.
+    return `${prefix}-${Date.now()}-${this.seq}-${randomBytes(4).toString("hex")}`;
   }
 
   private nowIso(): string {
@@ -355,6 +406,49 @@ export class RelayStore {
       CREATE INDEX IF NOT EXISTS idx_checkpoints_workflow ON checkpoints(workflow_id, step_index);
       CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_evidence_workflow ON verification_evidence(workflow_id, created_at DESC);
+    `);
+
+    // Team coordination. Additive tables only, so older databases keep working.
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS team_messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL,
+        type TEXT NOT NULL,
+        sender TEXT NOT NULL,
+        recipient TEXT NOT NULL,
+        task_id TEXT,
+        body TEXT NOT NULL,
+        data_json TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_team_messages_run ON team_messages(run_id, seq);
+
+      CREATE TABLE IF NOT EXISTS employees (
+        id TEXT PRIMARY KEY,
+        profile_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS employee_outcomes (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        employee_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        language TEXT NOT NULL,
+        passed INTEGER NOT NULL,
+        failure_kind TEXT,
+        repairs INTEGER NOT NULL,
+        latency_ms INTEGER NOT NULL,
+        source TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_outcomes_employee ON employee_outcomes(employee_id, seq);
+
+      CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL
+      );
     `);
 
     // Safe forward migration: add project_root column to workflows if missing.
@@ -513,6 +607,108 @@ export class RelayStore {
       CREATE INDEX IF NOT EXISTS idx_ide_shares_proj ON ide_task_shares(project_key, status, created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_ide_proposals_wf ON ide_proposals(workflow_id, created_at DESC);
     `);
+  }
+
+  /** Persists one message between employees, the Brain and the user. */
+  appendTeamMessage(input: Omit<TeamBusMessage, "seq" | "createdAt">): TeamBusMessage {
+    const createdAt = this.nowIso();
+    const body = redactSecrets(input.body).slice(0, 4_000);
+    const res = this.db
+      .prepare(
+        `INSERT INTO team_messages (run_id, type, sender, recipient, task_id, body, data_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.runId,
+        input.type,
+        input.sender,
+        input.recipient,
+        input.taskId,
+        body,
+        input.data === undefined ? null : redactSecrets(JSON.stringify(input.data)),
+        createdAt,
+      );
+    return { ...input, body, seq: Number(res.lastInsertRowid), createdAt };
+  }
+
+  listTeamMessages(runId: string, afterSeq = 0, limit = 500): TeamBusMessage[] {
+    const rows = this.db
+      .prepare("SELECT * FROM team_messages WHERE run_id = ? AND seq > ? ORDER BY seq LIMIT ?")
+      .all(runId, afterSeq, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      seq: Number(r.seq),
+      runId: String(r.run_id),
+      type: String(r.type),
+      sender: String(r.sender),
+      recipient: String(r.recipient),
+      taskId: r.task_id === null ? null : String(r.task_id),
+      body: String(r.body),
+      data: r.data_json ? (JSON.parse(String(r.data_json)) as unknown) : undefined,
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  saveEmployeeProfile(id: string, profile: unknown): void {
+    this.db
+      .prepare(
+        `INSERT INTO employees (id, profile_json, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET profile_json = excluded.profile_json, updated_at = excluded.updated_at`,
+      )
+      .run(id, JSON.stringify(profile), this.nowIso());
+  }
+
+  listEmployeeProfiles(): unknown[] {
+    return (this.db.prepare("SELECT profile_json FROM employees ORDER BY id").all() as Array<{ profile_json: string }>).map(
+      (r) => JSON.parse(r.profile_json) as unknown,
+    );
+  }
+
+  deleteEmployeeProfile(id: string): boolean {
+    return Number(this.db.prepare("DELETE FROM employees WHERE id = ?").run(id).changes) > 0;
+  }
+
+  recordEmployeeOutcome(o: Omit<EmployeeOutcome, "createdAt">): void {
+    this.db
+      .prepare(
+        `INSERT INTO employee_outcomes
+           (employee_id, run_id, task_id, role, language, passed, failure_kind, repairs, latency_ms, source, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        o.employeeId, o.runId, o.taskId, o.role, o.language, o.passed ? 1 : 0,
+        o.failureKind, o.repairs, Math.round(o.latencyMs), o.source, this.nowIso(),
+      );
+  }
+
+  /** Newest first. */
+  listEmployeeOutcomes(employeeId: string, limit = 100): EmployeeOutcome[] {
+    const rows = this.db
+      .prepare("SELECT * FROM employee_outcomes WHERE employee_id = ? ORDER BY seq DESC LIMIT ?")
+      .all(employeeId, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      employeeId: String(r.employee_id),
+      runId: String(r.run_id),
+      taskId: String(r.task_id),
+      role: String(r.role),
+      language: String(r.language),
+      passed: Number(r.passed) === 1,
+      failureKind: r.failure_kind === null ? null : String(r.failure_kind),
+      repairs: Number(r.repairs),
+      latencyMs: Number(r.latency_ms),
+      source: String(r.source) as EmployeeOutcome["source"],
+      createdAt: String(r.created_at),
+    }));
+  }
+
+  getSetting<T>(key: string): T | null {
+    const row = this.db.prepare("SELECT value_json FROM settings WHERE key = ?").get(key) as { value_json: string } | undefined;
+    return row ? (JSON.parse(row.value_json) as T) : null;
+  }
+
+  setSetting(key: string, value: unknown): void {
+    this.db
+      .prepare("INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json")
+      .run(key, JSON.stringify(value));
   }
 
   close(): void {

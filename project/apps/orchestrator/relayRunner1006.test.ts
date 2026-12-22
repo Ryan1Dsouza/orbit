@@ -247,7 +247,7 @@ describe("RELAY-RUNNER-1006 — runner reconciliation, RPC payload wiring & fail
     expect(detected?.detectedTestFiles).toEqual(["one.test.mjs", "two.test.mjs"]);
   });
 
-  it("wires buildApprovedTestPayload and runner deps into terminal, apply/repair, and parallel callbacks in App.tsx", () => {
+  it("wires buildApprovedTestPayload and runner deps into terminal, apply/repair, and team callbacks in App.tsx", () => {
     const appPath = path.resolve(process.cwd(), "..", "desktop", "src", "App.tsx");
     const src = fs.readFileSync(appPath, "utf8");
 
@@ -258,7 +258,7 @@ describe("RELAY-RUNNER-1006 — runner reconciliation, RPC payload wiring & fail
       return src.slice(start, next > start ? next : start + 2500);
     };
 
-    for (const cbName of ["handlePtyRunTests", "handleApproveAndApply", "handleRunParallel"]) {
+    for (const cbName of ["handlePtyRunTests", "handleApproveAndApply", "handleBuildWithTeam"]) {
       const block = extractCallback(cbName);
       expect(block, `${cbName} must call buildApprovedTestPayload`).toContain("buildApprovedTestPayload(");
       expect(block, `${cbName} must send payload.commandId`).toContain("commandId: payload.commandId");

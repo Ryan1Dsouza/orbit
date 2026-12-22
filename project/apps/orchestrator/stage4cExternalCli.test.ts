@@ -258,10 +258,13 @@ process.stdout.write(JSON.stringify({ result: "CLAUDE_PLAN_OK secret=sk-abcdefgh
       "dist",
       "worker.js",
     );
-    const child = spawn(process.execPath, [workerScript], {
-      stdio: ["pipe", "pipe", "pipe"],
-      env: { ...process.env, RELAY_DB_PATH: dbPath },
-    });
+    // Hide the PATH so an installed Claude Code can never be found, and never spawned, by the
+    // opted-in "missing" case below, whatever this machine has installed.
+    const env: NodeJS.ProcessEnv = { ...process.env, RELAY_DB_PATH: dbPath };
+    for (const key of Object.keys(env)) if (key.toUpperCase() === "PATH") delete env[key];
+    env.PATH = path.join(process.env.SYSTEMROOT ?? "/usr", process.platform === "win32" ? "System32" : "bin");
+    const child = spawn(process.execPath, [workerScript], { stdio: ["pipe", "pipe", "pipe"], env });
+    const exited = new Promise((r) => child.once("exit", r));
     const rl = readline.createInterface({ input: child.stdout });
     const waiters = new Map<number, (msg: Record<string, unknown>) => void>();
     rl.on("line", (line) => {
@@ -320,7 +323,8 @@ process.stdout.write(JSON.stringify({ result: "CLAUDE_PLAN_OK secret=sk-abcdefgh
       await call("worker.shutdown");
     } finally {
       rl.close();
-      await new Promise((r) => child.once("exit", r));
+      child.kill(); // Without this a failed assertion waits forever and is reported as a timeout.
+      await exited;
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   }, 15_000);

@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   copyFileSync,
   existsSync,
@@ -24,6 +25,7 @@ function runGit(
       cwd,
       encoding: "utf8",
       timeout: options.timeoutMs ?? 15_000,
+      maxBuffer: 64 * 1024 * 1024,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
       // Minimal safe env: never leak .env API keys into git hooks/subprocesses.
@@ -47,6 +49,37 @@ function runGit(
     }
     throw new Error(`git ${args[0]} failed: ${redactSecrets(stderr || stdout || "unknown error")}`);
   }
+}
+
+/**
+ * Every individual path that differs from HEAD (and from `baseSha` when given, so commits an
+ * agent made on its own branch count). NUL-delimited so spaces and non-ASCII names survive,
+ * untracked folders are expanded to files, and a rename is reported as a delete plus an add.
+ * Throws if Git cannot answer: "unknown" must never be mistaken for "clean".
+ */
+function listChangedPaths(dir: string, baseSha?: string): { path: string; untracked: boolean }[] {
+  const found = new Map<string, boolean>();
+  const status = runGit(dir, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"]);
+  for (const entry of status.stdout.split("\0")) {
+    if (entry.length > 3) found.set(entry.slice(3), entry.startsWith("??"));
+  }
+  if (baseSha) {
+    const committed = runGit(dir, ["diff", "--name-only", "--no-renames", "-z", baseSha]);
+    for (const rel of committed.stdout.split("\0")) {
+      if (rel && !found.has(rel)) found.set(rel, false);
+    }
+  }
+  return Array.from(found, ([rel, untracked]) => ({ path: rel, untracked }));
+}
+
+/** Windows paths are case-insensitive, so ownership checks must be too. */
+function pathKey(rel: string): string {
+  const posix = rel.replace(/\\/g, "/");
+  return process.platform === "win32" ? posix.toLowerCase() : posix;
+}
+
+function hashFile(absPath: string): string {
+  return createHash("sha256").update(readFileSync(absPath)).digest("hex");
 }
 
 export interface GitRepoInfo {
@@ -76,11 +109,7 @@ export function inspectGitRepo(dir: string): GitRepoInfo {
   const repoRoot = realpathSync(top.stdout.trim());
   const head = runGit(repoRoot, ["rev-parse", "HEAD"], { allowFailure: true });
   const branch = runGit(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"], { allowFailure: true });
-  const status = runGit(repoRoot, ["status", "--porcelain=v1"], { allowFailure: true });
-  const dirtyFiles = status.stdout
-    .split(/\r?\n/)
-    .map((l) => l.slice(3).trim())
-    .filter(Boolean);
+  const dirtyFiles = listChangedPaths(repoRoot).map((c) => c.path);
   const headSha = head.ok && head.stdout.trim() ? head.stdout.trim() : null;
 
   return {
@@ -230,6 +259,8 @@ export function createIsolatedWorktree(
   repoDir: string,
   taskId: string,
   writerId: string,
+  /** Start from this commit instead of HEAD, for example Relay's integration branch. */
+  baseSha?: string,
 ): ManagedWorktree {
   const info = inspectGitRepo(repoDir);
   if (!info.isGitRepo || !info.headSha) {
@@ -247,7 +278,8 @@ export function createIsolatedWorktree(
   const worktreePath = path.join(wtRoot, `${safeTask}-${safeWriter}-${suffix}`);
   const branchName = `relay/${safeTask}/${safeWriter}-${suffix}`;
 
-  runGit(info.repoRoot, ["worktree", "add", "-b", branchName, worktreePath, info.headSha]);
+  const base = baseSha ?? info.headSha;
+  runGit(info.repoRoot, ["worktree", "add", "-b", branchName, worktreePath, base]);
 
   return {
     id: `wt-${safeTask}-${safeWriter}-${suffix}`,
@@ -256,9 +288,61 @@ export function createIsolatedWorktree(
     repoRoot: info.repoRoot,
     worktreePath: realpathSync(worktreePath),
     branchName,
-    baseHeadSha: info.headSha,
+    baseHeadSha: base,
     createdAt: new Date().toISOString(),
   };
+}
+
+/**
+ * Copies one worker's files into Relay's integration worktree and commits them on its branch, so
+ * tasks that depend on this work can start from it. Never touches the user's branch or checkout.
+ */
+export function integrateFiles(
+  from: ManagedWorktree,
+  into: ManagedWorktree,
+  files: readonly string[],
+  message: string,
+): string {
+  for (const rel of files) {
+    const src = validateRelPath(from.worktreePath, rel);
+    const dst = validateRelPath(into.worktreePath, rel);
+    if (existsSync(src.absPath)) {
+      mkdirSync(path.dirname(dst.absPath), { recursive: true });
+      copyFileSync(src.absPath, dst.absPath);
+    } else if (existsSync(dst.absPath)) {
+      unlinkSync(dst.absPath);
+    }
+  }
+  runGit(into.worktreePath, ["add", "-A", "--", ...files]);
+  runGit(into.worktreePath, [
+    "-c", "user.name=Relay", "-c", "user.email=relay@localhost.invalid", "-c", "commit.gpgsign=false",
+    "commit", "--no-verify", "--allow-empty", "-m", message,
+  ]);
+  return runGit(into.worktreePath, ["rev-parse", "HEAD"]).stdout.trim();
+}
+
+/** Files that differ between two commits on Relay's integration branch, ignoring anything uncommitted. */
+export function committedFiles(wt: ManagedWorktree, baseSha: string): string[] {
+  return runGit(wt.worktreePath, ["diff", "--name-only", "--no-renames", "-z", baseSha, "HEAD"])
+    .stdout.split("\0").filter(Boolean).sort();
+}
+
+/**
+ * Discards whatever running tests or the program left in Relay's own integration worktree.
+ * Safe because all accepted work there is committed. Refuses any other folder.
+ */
+export function restoreIntegration(wt: ManagedWorktree): void {
+  if (wt.writerId !== "integration" || !path.dirname(wt.worktreePath).endsWith(".relay-worktrees")) {
+    throw new Error("Only Relay's integration worktree can be restored.");
+  }
+  runGit(wt.worktreePath, ["reset", "--hard", "HEAD"]);
+  runGit(wt.worktreePath, ["clean", "-fd"]);
+}
+
+/** A file's content at a commit, or null when it did not exist there. */
+export function readFileAt(repoDir: string, sha: string, relPath: string): string | null {
+  const res = runGit(repoDir, ["show", `${sha}:${relPath}`], { allowFailure: true });
+  return res.ok ? res.stdout : null;
 }
 
 export interface WorktreeDiffSnapshot {
@@ -277,21 +361,16 @@ export interface WorktreeDiffSnapshot {
  * Reads the real diff + untracked non-secret files inside an isolated worktree without modifying it.
  */
 export function getWorktreeDiff(wt: ManagedWorktree): WorktreeDiffSnapshot {
-  const status = runGit(wt.worktreePath, ["status", "--porcelain=v1"], { allowFailure: true });
   const trackedSet = new Set<string>();
   const untrackedFiles: string[] = [];
   const excludedSecretFiles: string[] = [];
 
-  for (const rawLine of status.stdout.split(/\r?\n/)) {
-    if (!rawLine.trim()) continue;
-    const code = rawLine.slice(0, 2);
-    const rel = rawLine.slice(3).trim().replace(/\\/g, "/");
-    if (!rel) continue;
+  for (const { path: rel, untracked } of listChangedPaths(wt.worktreePath, wt.baseHeadSha)) {
     if (isSecretRelativePath(rel)) {
       excludedSecretFiles.push(rel);
       continue;
     }
-    if (code === "??") {
+    if (untracked) {
       untrackedFiles.push(rel);
     } else {
       trackedSet.add(rel);
@@ -307,6 +386,10 @@ export function getWorktreeDiff(wt: ManagedWorktree): WorktreeDiffSnapshot {
     try {
       const { absPath } = validateRelPath(wt.worktreePath, rel);
       const body = readFileSync(absPath, "utf8");
+      if (body.includes("\0")) {
+        chunks.push(`--- /dev/null\n+++ b/${rel}\nBinary file (sha256 ${hashFile(absPath)})`);
+        continue;
+      }
       const lines = body.replace(/\r\n/g, "\n").split("\n").map((l) => `+${l}`).join("\n");
       chunks.push(`--- /dev/null\n+++ b/${rel}\n${lines}`);
     } catch {
@@ -342,20 +425,23 @@ export function detectWorktreeConflicts(
 ): ConflictReport {
   const fileOwners = new Map<string, string[]>();
   const fileHashes = new Map<string, Map<string, string>>();
+  const displayPath = new Map<string, string>();
 
   for (const wt of worktrees) {
     const snap = getWorktreeDiff(wt);
     for (const rel of snap.changedFiles) {
-      const owners = fileOwners.get(rel) ?? [];
+      const key = pathKey(rel);
+      if (!displayPath.has(key)) displayPath.set(key, rel);
+      const owners = fileOwners.get(key) ?? [];
       owners.push(wt.writerId);
-      fileOwners.set(rel, owners);
+      fileOwners.set(key, owners);
 
       try {
         const { absPath } = validateRelPath(wt.worktreePath, rel);
-        const contentHash = existsSync(absPath) ? sha256Text(readFileSync(absPath, "utf8")) : "DELETED";
-        const map = fileHashes.get(rel) ?? new Map<string, string>();
+        const contentHash = existsSync(absPath) ? hashFile(absPath) : "DELETED";
+        const map = fileHashes.get(key) ?? new Map<string, string>();
         map.set(wt.writerId, contentHash);
-        fileHashes.set(rel, map);
+        fileHashes.set(key, map);
       } catch {
         // Ignore unsafe paths here; caught during validation.
       }
@@ -364,9 +450,10 @@ export function detectWorktreeConflicts(
 
   const overlappingFiles: string[] = [];
   const details: string[] = [];
-  for (const [rel, owners] of fileOwners.entries()) {
+  for (const [key, owners] of fileOwners.entries()) {
     if (owners.length > 1) {
-      const uniqueHashes = new Set((fileHashes.get(rel) ?? new Map()).values());
+      const rel = displayPath.get(key)!;
+      const uniqueHashes = new Set((fileHashes.get(key) ?? new Map()).values());
       if (uniqueHashes.size > 1) {
         overlappingFiles.push(rel);
         details.push(`Conflicting edits to "${rel}" by writers: ${owners.join(", ")}.`);
@@ -390,6 +477,15 @@ export interface CombinedCandidateResult {
   includedFiles: string[];
   conflicts: ConflictReport;
   baseHeadSha: string;
+}
+
+/** Identity of a candidate's reviewed content: base commit plus the exact bytes of each included file. */
+export function hashCandidate(candidatePath: string, baseHeadSha: string, includedFiles: readonly string[]): string {
+  const files = [...includedFiles].sort().map((rel) => {
+    const { absPath, relPath } = validateRelPath(candidatePath, rel);
+    return `${relPath}:${existsSync(absPath) ? hashFile(absPath) : "DELETED"}`;
+  });
+  return sha256Text(JSON.stringify({ baseHeadSha, files }));
 }
 
 /**
@@ -427,7 +523,6 @@ export function buildCombinedCandidate(
   runGit(info.repoRoot, ["worktree", "add", "--detach", candidatePath, baseHeadSha]);
 
   const includedFiles: string[] = [];
-  const fileDigestParts: string[] = [];
   for (const wt of worktrees) {
     const snap = getWorktreeDiff(wt);
     for (const rel of snap.changedFiles) {
@@ -436,16 +531,14 @@ export function buildCombinedCandidate(
       if (existsSync(src.absPath)) {
         mkdirSync(path.dirname(dst.absPath), { recursive: true });
         copyFileSync(src.absPath, dst.absPath);
-        fileDigestParts.push(`${rel}:${sha256Text(readFileSync(dst.absPath, "utf8"))}`);
       } else if (existsSync(dst.absPath)) {
         unlinkSync(dst.absPath);
-        fileDigestParts.push(`${rel}:DELETED`);
       }
       if (!includedFiles.includes(rel)) includedFiles.push(rel);
     }
   }
 
-  const candidateHash = sha256Text(JSON.stringify({ baseHeadSha, files: fileDigestParts.sort() }));
+  const candidateHash = hashCandidate(candidatePath, baseHeadSha, includedFiles);
   return {
     status: "ready",
     candidatePath: realpathSync(candidatePath),
@@ -457,7 +550,13 @@ export function buildCombinedCandidate(
 }
 
 export interface ApplyWorktreeResult {
-  status: "applied" | "paused_approval_required" | "paused_stale_base" | "paused_dirty_overlap";
+  status:
+    | "applied"
+    | "already_merged"
+    | "paused_approval_required"
+    | "paused_stale_base"
+    | "paused_stale_candidate"
+    | "paused_dirty_overlap";
   appliedFiles: string[];
   message: string;
   baseHeadSha: string;
@@ -497,9 +596,8 @@ export function applyApprovedWorktreeToMain(
     };
   }
 
-  const dirtyOverlap = changedFiles.filter((f) =>
-    info.dirtyFiles.some((d) => d.replace(/\\/g, "/") === f.replace(/\\/g, "/")),
-  );
+  const dirtyKeys = new Set(info.dirtyFiles.map(pathKey));
+  const dirtyOverlap = changedFiles.filter((f) => dirtyKeys.has(pathKey(f)));
   if (dirtyOverlap.length > 0) {
     return {
       status: "paused_dirty_overlap",
@@ -509,16 +607,40 @@ export function applyApprovedWorktreeToMain(
     };
   }
 
-  const appliedFiles: string[] = [];
-  for (const rel of changedFiles) {
+  // Resolve and read everything before the first write, then undo completed writes if one fails,
+  // so main never ends up holding half a merge.
+  const writes = changedFiles.map((rel) => {
     const src = validateRelPath(sourceWorktreePath, rel);
     const dst = validateRelPath(info.repoRoot, rel);
-    if (existsSync(src.absPath)) {
-      mkdirSync(path.dirname(dst.absPath), { recursive: true });
-      const content = readFileSync(src.absPath, "utf8");
-      writeFileSync(dst.absPath, content, "utf8");
-      appliedFiles.push(dst.relPath);
+    return {
+      ...dst,
+      next: existsSync(src.absPath) ? readFileSync(src.absPath) : null,
+      previous: existsSync(dst.absPath) ? readFileSync(dst.absPath) : null,
+    };
+  });
+  const put = (absPath: string, content: Buffer | null) => {
+    if (content !== null) {
+      mkdirSync(path.dirname(absPath), { recursive: true });
+      writeFileSync(absPath, content);
+    } else if (existsSync(absPath)) {
+      unlinkSync(absPath);
     }
+  };
+  const appliedFiles: string[] = [];
+  try {
+    for (const w of writes) {
+      put(w.absPath, w.next);
+      appliedFiles.push(w.relPath);
+    }
+  } catch (err) {
+    for (const w of writes.slice(0, appliedFiles.length + 1)) {
+      try {
+        put(w.absPath, w.previous);
+      } catch {
+        // Keep restoring the remaining files.
+      }
+    }
+    throw new Error(`Merge failed and was undone: ${redactSecrets(err instanceof Error ? err.message : String(err))}`);
   }
 
   return {

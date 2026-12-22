@@ -2,6 +2,7 @@ import { getVersion } from "@tauri-apps/api/app";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import type {
   ApplyAndRepairResult,
   ClaudeDesktopMcpStatus,
@@ -11,7 +12,6 @@ import type {
   DiscoverySnapshot,
   IdeAgentProfile,
   OptionalCloudAdapterSpec,
-  ParallelRunResult,
   ProbeProvidersResult,
   RoleModelTarget,
   RollbackSnapshot,
@@ -34,12 +34,19 @@ import type {
 } from "./types";
 import {
   buildApprovedTestPayload,
+  FolderPickerGuard,
   ProjectScopeGuard,
   reconcileRunnerSelection,
+  validateAbsoluteFolderPath,
   validateApprovalTarget,
+  validateProjectFolderName,
   type ApprovedRunnerId,
   type ApprovedRunnerSpec,
+  type FolderPickerKind,
 } from "./projectGuard";
+import { EmployeesPanel } from "./EmployeesPanel";
+import { EndpointSettings } from "./EndpointSettings";
+import { ProjectRunPanel } from "./ProjectRunPanel";
 import { LandingPage } from "./LandingPage";
 import { OrbitIntro } from "./OrbitIntro";
 import { TerminalPanel, type PtySessionInfo } from "./TerminalPanel";
@@ -52,6 +59,9 @@ const EXAMPLE_WORKSPACE_TASK =
 
 const EXAMPLE_INLINE_TASK =
   "Fix freeShipping(totalCents, discountCents) so orders with totalCents - discountCents >= 5000 qualify. Test (5000,0)=true, (4999,0)=false, (6000,1500)=false, (5000,5000)=false, (9999,4999)=true.";
+
+/** Menu choice that opens Settings instead of choosing a model. */
+const ADD_ENDPOINT = "add-endpoint";
 
 const DEFAULT_TEAM: TeamConfig = {
   manager: {
@@ -143,15 +153,42 @@ async function workerCall<T>(
   method: string,
   params: Record<string, unknown> = {},
 ): Promise<T> {
-  return invoke<T>("worker_call", { method, params });
+  if (isTauri()) return invoke<T>("worker_call", { method, params });
+  // In a browser, the dev server passes scanning and team settings to the same worker (workerBridge.ts).
+  const res = await fetch("/__relay", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ method, params }) });
+  const reply = (await res.json().catch(() => ({ error: { message: "Relay's helper is not running." } }))) as { result?: T; error?: { message: string } };
+  if (reply.error) throw new Error(reply.error.message);
+  return reply.result as T;
 }
+
+const VIEW_ORDER: ViewId[] = ["landing", "tasks", "team", "history"];
 
 export function App() {
   const inTauri = isTauri();
   const mountedRef = useRef(true);
   const projectGuardRef = useRef(new ProjectScopeGuard());
+  const pickerGuardRef = useRef(new FolderPickerGuard());
   const approveInFlightRef = useRef(false);
-  const [view, setView] = useState<ViewId>(() => (isTauri() ? "tasks" : "landing"));
+  const [view, showView] = useState<ViewId>(() => (isTauri() ? "tasks" : "landing"));
+  const viewRef = useRef(view);
+  /** Slides to the next page. Browsers without view transitions simply switch. */
+  const setView = useCallback((next: ViewId) => {
+    if (next === viewRef.current) return;
+    const back = VIEW_ORDER.indexOf(next) < VIEW_ORDER.indexOf(viewRef.current);
+    viewRef.current = next;
+    const change = () => {
+      flushSync(() => showView(next));
+      window.scrollTo({ top: 0, behavior: "instant" });
+    };
+    document.documentElement.dataset.nav = back ? "back" : "forward";
+    if (document.startViewTransition) document.startViewTransition(change);
+    else change();
+  }, []);
+  /** Whether Relay's helper answers: always in the desktop app, through the dev server in a browser. */
+  const [connected, setConnected] = useState(isTauri);
+  const [scan, setScan] = useState<{ busy: boolean; note: string | null }>({ busy: false, note: null });
+  const [teamVersion, setTeamVersion] = useState(0);
+  const [browserNoteHidden, setBrowserNoteHidden] = useState(false);
   const [showIntro, setShowIntro] = useState<boolean>(() => !isTauri());
   const [theme, setTheme] = useState<"light" | "dark">(() => {
     try {
@@ -249,6 +286,13 @@ export function App() {
   const [availabilityNote, setAvailabilityNote] = useState<string | null>(null);
   const [newProjectModal, setNewProjectModal] = useState(false);
   const [newProjectName, setNewProjectName] = useState("relay-demo-app");
+  const [newProjectParentPath, setNewProjectParentPath] = useState("");
+  const [newProjectError, setNewProjectError] = useState<string | null>(null);
+  const [createProjectBusy, setCreateProjectBusy] = useState(false);
+  const [openProjectInput, setOpenProjectInput] = useState("");
+  const [openProjectError, setOpenProjectError] = useState<string | null>(null);
+  const [openProjectBusy, setOpenProjectBusy] = useState(false);
+  const [pickerBusy, setPickerBusy] = useState<FolderPickerKind | null>(null);
 
   // Team / IDE / Claude Desktop MCP state
   const [ideProfiles, setIdeProfiles] = useState<IdeAgentProfile[]>([]);
@@ -270,13 +314,16 @@ export function App() {
   const [activeRole, setActiveRole] = useState<TeamRoleId | null>(null);
   const [liveMessages, setLiveMessages] = useState<TeamMessage[]>([]);
   const [runResult, setRunResult] = useState<TeamRunResult | null>(null);
+  const [rollbackNotice, setRollbackNotice] = useState<string | null>(null);
+  /** The proposal that was already submitted, so the same diff cannot be approved twice. */
+  const [settledPatchId, setSettledPatchId] = useState<string | null>(null);
   const [liveVerification, setLiveVerification] =
     useState<VerificationResult | null>(null);
   const [repairBusy, setRepairBusy] = useState(false);
   const [repairResult, setRepairResult] = useState<ApplyAndRepairResult | null>(null);
   const [lastRollback, setLastRollback] = useState<RollbackSnapshot | null>(null);
-  const [parallelResult, setParallelResult] = useState<ParallelRunResult | null>(null);
-  const [parallelMergeStatus, setParallelMergeStatus] = useState<string | null>(null);
+  const [teamRunId, setTeamRunId] = useState<string | null>(null);
+  const [teamRunBusy, setTeamRunBusy] = useState(false);
 
   // History & Shared Project Memory
   const [history, setHistory] = useState<StoredHistoryRun[]>([]);
@@ -652,29 +699,42 @@ export function App() {
 
   const openProjectPath = useCallback(
     async (rootDir: string) => {
-      if (!inTauri || !rootDir.trim()) return;
-      if (activeRunId || repairBusy) {
-        setError("Cannot switch projects while a run or patch apply is in progress. Stop or finish first.");
+      if (!inTauri) return;
+      const checked = validateAbsoluteFolderPath(rootDir);
+      if (!checked.ok) {
+        setOpenProjectError(checked.reason);
+        setError(checked.reason);
         return;
       }
+      if (activeRunId || repairBusy) {
+        const msg = "Cannot switch projects while a run or patch apply is in progress. Stop or finish first.";
+        setOpenProjectError(msg);
+        setError(msg);
+        return;
+      }
+      // Manual or accepted open invalidates any stuck native folder dialog so late resolves cannot clobber state.
+      pickerGuardRef.current.invalidatePending();
+      setOpenProjectError(null);
+      setOpenProjectBusy(true);
       setError(null);
-      const token = projectGuardRef.current.beginProject(rootDir);
+      const token = projectGuardRef.current.beginProject(checked.path);
       try {
         const res = await workerCall<{
           project: StoredProject;
           scan: WorkspaceScanResult;
           gitInfo?: typeof gitInfo;
           runners?: typeof availableRunners;
-        }>("projects.open", { rootDir });
+        }>("projects.open", { rootDir: checked.path });
         if (!mountedRef.current || !projectGuardRef.current.isCurrent(token)) return;
+        setOpenProjectInput(res.project.rootPath);
         setActiveProject(res.project);
         setProjectScan(res.scan);
         applyRunnersForRoot(res.runners ?? [], res.project.rootPath);
         setActiveWorktree(null);
         setRunResult(null);
+        setSettledPatchId(null);
+        setRollbackNotice(null);
         setRepairResult(null);
-        setParallelResult(null);
-        setParallelMergeStatus(null);
         setReviewShares([]);
         setReviewFindings([]);
         setIdeShares([]);
@@ -709,11 +769,15 @@ export function App() {
         ]);
       } catch (err) {
         if (mountedRef.current && projectGuardRef.current.isCurrent(token)) {
-          setError(err instanceof Error ? err.message : String(err));
+          const msg = err instanceof Error ? err.message : String(err);
+          setOpenProjectError(msg);
+          setError(msg);
         }
+      } finally {
+        if (mountedRef.current) setOpenProjectBusy(false);
       }
     },
-    [inTauri, activeRunId, repairBusy, refreshProjects, refreshProjectMemory, refreshHistory, refreshReviews, refreshIdeMcp],
+    [inTauri, activeRunId, repairBusy, applyRunnersForRoot, refreshProjects, refreshProjectMemory, refreshHistory, refreshReviews, refreshIdeMcp],
   );
 
   const handleInitGitForProject = useCallback(async () => {
@@ -765,27 +829,100 @@ export function App() {
 
   const handleOpenProjectPicker = useCallback(async () => {
     if (!inTauri) return;
+    const ticket = pickerGuardRef.current.begin("open", projectGuardRef.current.getGeneration());
+    if (!ticket) {
+      setOpenProjectError("A folder dialog is already open (it may be behind Relay). Paste an absolute path above and click Open.");
+      return;
+    }
+    setOpenProjectError(null);
+    setPickerBusy("open");
     try {
       const selected = await invoke<string | null>("pick_project_folder", {
         title: "Open project folder for Relay",
       });
-      if (selected) await openProjectPath(selected);
+      if (!mountedRef.current || !pickerGuardRef.current.isCurrent(ticket, projectGuardRef.current.getGeneration())) {
+        return;
+      }
+      if (selected) {
+        setOpenProjectInput(selected);
+        await openProjectPath(selected);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current && pickerGuardRef.current.isCurrent(ticket, projectGuardRef.current.getGeneration())) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setOpenProjectError(msg);
+        setError(msg);
+      }
+    } finally {
+      pickerGuardRef.current.finish(ticket);
+      if (mountedRef.current && !pickerGuardRef.current.isActive()) {
+        setPickerBusy(null);
+      }
     }
   }, [inTauri, openProjectPath]);
 
-  const handleCreateProject = useCallback(async () => {
-    if (!inTauri || !newProjectName.trim()) return;
-    if (activeRunId || repairBusy) {
-      setError("Cannot create a new project while a run or patch apply is in progress.");
+  const handleBrowseNewProjectParent = useCallback(async () => {
+    if (!inTauri) return;
+    const ticket = pickerGuardRef.current.begin("parent", projectGuardRef.current.getGeneration());
+    if (!ticket) {
+      setNewProjectError("A folder dialog is already open (it may be behind Relay). Paste an absolute parent path above.");
       return;
     }
+    setNewProjectError(null);
+    setPickerBusy("parent");
     try {
-      const parent = await invoke<string | null>("pick_project_folder", {
+      const selected = await invoke<string | null>("pick_project_folder", {
         title: "Choose parent folder for your new project",
       });
-      if (!parent) return;
+      if (!mountedRef.current || !pickerGuardRef.current.isCurrent(ticket, projectGuardRef.current.getGeneration())) {
+        return;
+      }
+      if (selected) {
+        setNewProjectParentPath(selected);
+        setNewProjectError(null);
+      }
+    } catch (err) {
+      if (mountedRef.current && pickerGuardRef.current.isCurrent(ticket, projectGuardRef.current.getGeneration())) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setNewProjectError(msg);
+        setError(msg);
+      }
+    } finally {
+      pickerGuardRef.current.finish(ticket);
+      if (mountedRef.current && !pickerGuardRef.current.isActive()) {
+        setPickerBusy(null);
+      }
+    }
+  }, [inTauri]);
+
+  const handleCreateProject = useCallback(async () => {
+    if (!inTauri || createProjectBusy) return;
+    if (activeRunId || repairBusy) {
+      const msg = "Cannot create a new project while a run or patch apply is in progress.";
+      setNewProjectError(msg);
+      setError(msg);
+      return;
+    }
+    const parentCheck = validateAbsoluteFolderPath(newProjectParentPath);
+    if (!parentCheck.ok) {
+      setNewProjectError(parentCheck.reason);
+      setError(parentCheck.reason);
+      return;
+    }
+    const nameCheck = validateProjectFolderName(newProjectName);
+    if (!nameCheck.ok) {
+      setNewProjectError(nameCheck.reason);
+      setError(nameCheck.reason);
+      return;
+    }
+    // Manual create invalidates any stuck native folder dialog so late resolves cannot clobber state.
+    pickerGuardRef.current.invalidatePending();
+    setNewProjectError(null);
+    setOpenProjectError(null);
+    setCreateProjectBusy(true);
+    setError(null);
+    const startGen = projectGuardRef.current.getGeneration();
+    try {
       const res = await workerCall<{
         project: StoredProject;
         scan: WorkspaceScanResult;
@@ -793,22 +930,24 @@ export function App() {
         runners?: typeof availableRunners;
         gitInit?: { ok: boolean; message: string } | null;
       }>("projects.create", {
-        parentDir: parent,
-        name: newProjectName.trim(),
+        parentDir: parentCheck.path,
+        name: nameCheck.name,
         initGit: initGitOnCreate,
       });
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || projectGuardRef.current.getGeneration() !== startGen) return;
       const token = projectGuardRef.current.beginProject(res.project.rootPath);
       setNewProjectModal(false);
+      setNewProjectError(null);
+      setOpenProjectInput(res.project.rootPath);
       setActiveProject(res.project);
       setProjectScan(res.scan);
       setGitInfo(res.gitInfo ?? null);
       applyRunnersForRoot(res.runners ?? [], res.project.rootPath);
       setActiveWorktree(null);
       setRunResult(null);
+      setSettledPatchId(null);
+      setRollbackNotice(null);
       setRepairResult(null);
-      setParallelResult(null);
-      setParallelMergeStatus(null);
       setReviewShares([]);
       setReviewFindings([]);
       setIdeShares([]);
@@ -839,16 +978,23 @@ export function App() {
         refreshIdeMcp(res.project.rootPath),
       ]);
     } catch (err) {
-      if (mountedRef.current) setError(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current && projectGuardRef.current.getGeneration() === startGen) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setNewProjectError(msg);
+        setError(msg);
+      }
+    } finally {
+      if (mountedRef.current) setCreateProjectBusy(false);
     }
-  }, [inTauri, newProjectName, initGitOnCreate, activeRunId, repairBusy, refreshProjects, refreshProjectMemory, refreshHistory, refreshReviews, refreshIdeMcp]);
+  }, [inTauri, createProjectBusy, newProjectParentPath, newProjectName, initGitOnCreate, activeRunId, repairBusy, applyRunnersForRoot, refreshProjects, refreshProjectMemory, refreshHistory, refreshReviews, refreshIdeMcp]);
 
   const refreshEnvironment = useCallback(async () => {
-    if (!inTauri) return;
     try {
       const [disc, pr, cfg, conn, acp, catalog, projs, mat] = await Promise.all([
-        invoke<DiscoveryResponse>("discover_agents"),
-        invoke<ProbeProvidersResult>("probe_providers"),
+        inTauri
+          ? invoke<DiscoveryResponse>("discover_agents")
+          : workerCall<DiscoverySnapshot>("agents.discover").then((found) => ({ worker: null, snapshot: found, diagnostics: found.diagnostics })),
+        inTauri ? invoke<ProbeProvidersResult>("probe_providers") : workerCall<ProbeProvidersResult>("providers.probe"),
         workerCall<{
           config: TeamConfig;
           cloudAdapters: OptionalCloudAdapterSpec[];
@@ -891,9 +1037,14 @@ export function App() {
       const running = catalog.ides.find((i) => i.running);
       if (running) setSelectedIdeId(running.ideId);
       setReconnecting(false);
+      setConnected(true);
       await refreshHistory();
     } catch (err) {
       if (!mountedRef.current) return;
+      if (!inTauri) {
+        setScan({ busy: false, note: err instanceof Error ? err.message : String(err) });
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       if (isBenignShutdownError(msg)) {
         setReconnecting(true);
@@ -902,6 +1053,35 @@ export function App() {
       setError(msg);
     }
   }, [inTauri, customUrl, customModel, refreshHistory]);
+
+  /** Looks for editors and command-line tools again. Much quicker than refreshing everything. */
+  const rescanTools = useCallback(async () => {
+    setScan({ busy: true, note: null });
+    try {
+      const [found, cli] = await Promise.all([
+        workerCall<{ ides: IdeAgentProfile[]; claudeDesktopMcp: ClaudeDesktopMcpStatus }>("ide.agents"),
+        workerCall<{ items: typeof extCliItems }>("externalCli.status"),
+      ]);
+      if (!mountedRef.current) return;
+      setConnected(true);
+      setIdeProfiles(found.ides);
+      setClaudeMcp(found.claudeDesktopMcp);
+      setExtCliItems(cli.items);
+      const editors = found.ides.filter((i) => i.installed || i.running).map((i) => i.ideLabel);
+      setScan({ busy: false, note: `${editors.length ? `Found ${editors.join(", ")}` : "No supported editor found"}. Checked at ${new Date().toLocaleTimeString()}.` });
+    } catch (err) {
+      if (mountedRef.current) setScan({ busy: false, note: err instanceof Error ? err.message : String(err) });
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!connected) return;
+    void workerCall<{ settings: { customEndpoint: { baseUrl: string; modelId: string } | null } }>("brain.get").then(({ settings }) => {
+      if (!mountedRef.current || !settings.customEndpoint) return;
+      setCustomUrl(settings.customEndpoint.baseUrl);
+      setCustomModel(settings.customEndpoint.modelId);
+    }).catch(() => { });
+  }, [connected]);
 
   const handleRestartWorker = useCallback(async () => {
     if (!inTauri || activeRunId) return;
@@ -923,6 +1103,10 @@ export function App() {
 
   const updateRolePrimary = useCallback(
     (role: "manager" | "builder" | "reviewer", raw: string) => {
+      if (raw === ADD_ENDPOINT) {
+        setSettingsOpen(true);
+        return;
+      }
       // Check if user selected an IDE-assisted/MCP Builder (no silent fallback to local Qwen!).
       if (role === "builder" && (raw.startsWith("antigravity-ide::") || raw.startsWith("cursor::") || raw.startsWith("vscode::"))) {
         const opt = activeIdeProfile?.agents.find((a) => a.id === raw);
@@ -1182,6 +1366,8 @@ export function App() {
     const runId = `team-${Date.now()}`;
     setError(null);
     setRunResult(null);
+    setSettledPatchId(null);
+    setRollbackNotice(null);
     setRepairResult(null);
     setLastRollback(null);
     setLiveMessages([]);
@@ -1280,6 +1466,7 @@ export function App() {
         : teamConfig.customEndpoint ?? null,
     };
     setError(null);
+    setRollbackNotice(null);
     approveInFlightRef.current = true;
     setRepairBusy(true);
     try {
@@ -1298,6 +1485,9 @@ export function App() {
       });
       if (!mountedRef.current || !projectGuardRef.current.isCurrent(scopeToken)) return;
       setRepairResult(res);
+      if (res.status !== "paused_approval_required" && res.status !== "rolled_back_error") {
+        setSettledPatchId(runResult.patchPreview?.patchId ?? null);
+      }
       if (res.status === "awaiting_patch_approval" && res.patchPreview && res.proposedEdits?.length) {
         setRunResult((prev) => ({
           ...(prev ?? {
@@ -1317,6 +1507,7 @@ export function App() {
           status: "awaiting_patch_approval",
           patchPreview: res.patchPreview,
           proposedEdits: res.proposedEdits,
+          messages: [], // The earlier review was of a different diff.
           summary: res.summary,
           attributionLabel: res.recoveryLabel ?? "auto_recovery",
         }));
@@ -1410,6 +1601,7 @@ export function App() {
           status: "awaiting_patch_approval",
           patchPreview: res.patchPreview,
           proposedEdits: res.proposedEdits,
+          messages: [], // The earlier review was of a different diff.
           summary: res.summary,
           attributionLabel: res.recoveryLabel,
         }));
@@ -1472,11 +1664,18 @@ export function App() {
     const scopeToken = projectGuardRef.current.capture();
     setError(null);
     try {
-      await workerCall("workspace.rollback", { rollbackSnapshot: lastRollback });
+      const rolledBack = await workerCall<{ restored: string[]; removed: string[]; skipped: string[] }>(
+        "workspace.rollback",
+        { rollbackSnapshot: lastRollback },
+      );
       if (!mountedRef.current || !projectGuardRef.current.isCurrent(scopeToken)) return;
       setLastRollback(null);
-      setRepairResult((prev) =>
-        prev ? { ...prev, summary: "Rolled back to exact pre-patch files." } : prev,
+      if (rolledBack.skipped.length === 0) setSettledPatchId(null);
+      setRepairResult(null);
+      setRollbackNotice(
+        rolledBack.skipped.length > 0
+          ? `Rolled back, except files changed since Relay wrote them: ${rolledBack.skipped.join(", ")}. Those were left as they are.`
+          : "Rolled back. The files are as they were before you approved this change.",
       );
       const scanRes = await workerCall<{ scan: WorkspaceScanResult; runners?: ApprovedRunnerSpec[] }>("projects.open", {
         rootDir: activeProject.rootPath,
@@ -1557,96 +1756,32 @@ export function App() {
     }
   }, [inTauri, availabilityBusy, refreshEnvironment]);
 
-  const handleRunParallel = useCallback(async () => {
-    if (!inTauri || !activeProject || !goal.trim() || activeRunId) return;
+  /** Hands the goal to the Brain. Planning runs in the background and the run panel follows it. */
+  const handleBuildWithTeam = useCallback(async () => {
+    if (!inTauri || !activeProject || !goal.trim() || activeRunId || teamRunBusy) return;
     const payload = buildApprovedTestPayload(availableRunners, selectedRunnerId, selectedScriptPath);
     if (!payload.ok) {
       setError(payload.reason);
       return;
     }
     const scopeToken = projectGuardRef.current.capture();
-    const runId = `par-${Date.now()}`;
+    setTeamRunBusy(true);
     setError(null);
-    setParallelResult(null);
-    setParallelMergeStatus(null);
-    setActiveRunId(runId);
-    setActiveRole("builder");
-    const cfg: TeamConfig = {
-      ...teamConfig,
-      customEndpoint: customUrl.trim()
-        ? {
-          baseUrl: customUrl.trim(),
-          modelId: customModel.trim() || "qwen3-32b",
-          label: "Custom Cloud / Kaggle 32B",
-        }
-        : null,
-    };
     try {
-      const authorizedProviders = (["codex", "claude-code"] as const).filter(
-        (p) => authorizedCliProviders[p],
-      );
-      const res = await workerCall<ParallelRunResult>("parallel.run", {
-        runId,
+      const run = await workerCall<{ runId: string }>("project.start", {
         goal: goal.trim(),
         projectRoot: activeProject.rootPath,
-        teamConfig: cfg,
         commandId: payload.commandId,
         scriptRelPath: payload.scriptRelPath,
-        runBaselineTest: true,
-        runReviewer: true,
-        authorizedProviders,
-        timeoutMsPerCall: 55_000,
       });
-      if (!mountedRef.current || !projectGuardRef.current.isCurrent(scopeToken)) return;
-      setParallelResult(res);
-      await refreshHistory(activeProject.rootPath);
+      if (mountedRef.current && projectGuardRef.current.isCurrent(scopeToken)) setTeamRunId(run.runId);
     } catch (err) {
-      if (!mountedRef.current || !projectGuardRef.current.isCurrent(scopeToken)) return;
-      setError(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current && projectGuardRef.current.isCurrent(scopeToken)) setError(err instanceof Error ? err.message : String(err));
     } finally {
-      if (mountedRef.current) {
-        setActiveRunId(null);
-        setActiveRole(null);
-        setAuthorizedCliProviders({ codex: false, "claude-code": false });
-      }
+      if (mountedRef.current) setTeamRunBusy(false);
     }
-  }, [inTauri, activeProject, goal, activeRunId, teamConfig, customUrl, customModel, availableRunners, selectedRunnerId, selectedScriptPath, authorizedCliProviders, refreshHistory]);
-
-  const handleApproveParallelMerge = useCallback(async () => {
-    if (!inTauri || !parallelResult?.candidatePath || !parallelResult.baseHeadSha || approveInFlightRef.current) return;
-    const guardCheck = validateApprovalTarget({
-      activeProjectRoot: activeProject?.rootPath,
-      targetProjectRoot: parallelResult.projectRoot,
-    });
-    if (!guardCheck.ok) {
-      setError(guardCheck.reason);
-      return;
-    }
-    const scopeToken = projectGuardRef.current.capture();
-    setError(null);
-    approveInFlightRef.current = true;
-    try {
-      const res = await workerCall<{ status: string; message: string; appliedFiles: string[] }>(
-        "parallel.merge",
-        {
-          runId: parallelResult.runId,
-          repoRoot: parallelResult.projectRoot,
-          candidatePath: parallelResult.candidatePath,
-          includedFiles: parallelResult.includedFiles,
-          expectedBaseHeadSha: parallelResult.baseHeadSha,
-          humanApproved: true,
-        },
-      );
-      if (!mountedRef.current || !projectGuardRef.current.isCurrent(scopeToken)) return;
-      setParallelMergeStatus(`${res.status}: ${res.message}`);
-      await refreshHistory(parallelResult.projectRoot);
-    } catch (err) {
-      if (!mountedRef.current || !projectGuardRef.current.isCurrent(scopeToken)) return;
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      approveInFlightRef.current = false;
-    }
-  }, [inTauri, activeProject, parallelResult, refreshHistory]);
+  }, [inTauri, activeProject, goal, activeRunId, teamRunBusy, availableRunners, selectedRunnerId, selectedScriptPath]);
+  useEffect(() => setTeamRunId(null), [activeProject?.rootPath]);
 
   const handleCopy = useCallback((key: string, text: string) => {
     void navigator.clipboard?.writeText(text);
@@ -1692,7 +1827,10 @@ export function App() {
 
   useEffect(() => {
     mountedRef.current = true;
-    if (!inTauri) return;
+    if (!inTauri) {
+      void rescanTools().then(() => refreshEnvironment());
+      return () => { mountedRef.current = false; };
+    }
     let cancelled = false;
     let unlistenTeam: (() => void) | null = null;
     let unlistenDiag: (() => void) | null = null;
@@ -1749,7 +1887,7 @@ export function App() {
       unlistenDiag?.();
       unlistenPty?.();
     };
-  }, [inTauri, refreshEnvironment, refreshPtySessions, refreshReviews, refreshIdeMcp]);
+  }, [inTauri, refreshEnvironment, rescanTools, refreshPtySessions, refreshReviews, refreshIdeMcp]);
 
   // Poll review findings live while any external review share is pending (updates Relay without restart!).
   useEffect(() => {
@@ -1810,6 +1948,7 @@ export function App() {
         label: `Cloud / Kaggle 32B · ${customModel.trim() || "qwen3-32b"}`,
       });
     }
+    else opts.push({ value: ADD_ENDPOINT, label: "Qwen3 32B (add its address first)" });
     return opts;
   }, [ollamaReady, groqReady, geminiReady, customUrl, customModel, adaptersMatrix, extCliItems, authorizedCliProviders]);
 
@@ -1877,6 +2016,8 @@ export function App() {
     [roleStatus],
   );
 
+  const latestReview = [...(runResult?.messages ?? [])].reverse().find((m) => m.role === "reviewer") ?? null;
+
   if (view === "landing") {
     return (
       <>
@@ -1933,8 +2074,8 @@ export function App() {
               {theme === "light" ? "☾" : "☀"}
             </button>
             <span className="status-chip">
-              <span className={`dot ${!inTauri || reconnecting ? "dot-amber" : worker?.state === "running" ? "dot-green" : "dot-amber"}`} />
-              {!inTauri ? "Preview" : reconnecting ? "Reconnecting..." : worker?.state === "running" ? "Ready" : "Starting"}
+              <span className={`dot ${!inTauri ? (connected ? "dot-green" : "dot-amber") : reconnecting ? "dot-amber" : worker?.state === "running" ? "dot-green" : "dot-amber"}`} />
+              {!inTauri ? "Browser" : reconnecting ? "Reconnecting..." : worker?.state === "running" ? "Ready" : "Starting"}
             </span>
             <button type="button" className="btn btn-ghost" onClick={() => setSettingsOpen(true)}>
               Settings
@@ -1944,14 +2085,12 @@ export function App() {
       </header>
 
       <main className={`canvas ${view === "history" ? "canvas-narrow" : ""}`}>
-        {!inTauri && (
-          <div className="notice notice-warn notice-inline">
+        {!inTauri && view === "tasks" && !browserNoteHidden && (
+          <div className="notice notice-inline">
             <span>
-              <strong>Preview mode.</strong> Run <code>pnpm desktop</code> to enable native folder pickers, local models, and real tests.
+              <strong>You are using Relay in a browser.</strong> You can set up your team here. A browser cannot open your folders, so to run a task, start the desktop app with <code>pnpm desktop</code>.
             </span>
-            <button type="button" className="link-btn" onClick={() => setView("landing")}>
-              Back to overview
-            </button>
+            <button type="button" className="link-btn" onClick={() => setBrowserNoteHidden(true)}>Hide</button>
           </div>
         )}
 
@@ -1960,12 +2099,51 @@ export function App() {
         {/* ==================== 1. TASKS (PROJECT-SCOPED WORKFLOW) ==================== */}
         {view === "tasks" && (
           <>
-            <div className="project-bar">
-              <div className="project-bar-left">
-                <button type="button" className="btn" onClick={() => void handleOpenProjectPicker()} disabled={!inTauri}>
-                  Open project
+            <div className="project-bar" style={{ flexWrap: "wrap", gap: 8 }}>
+              <div className="project-bar-left" style={{ flexWrap: "wrap", gap: 6, flex: "1 1 520px" }}>
+                <input
+                  className="input"
+                  style={{ flex: "1 1 260px", minWidth: 200, padding: "6px 10px", fontSize: 12.5 }}
+                  aria-label="Open project absolute path"
+                  value={openProjectInput}
+                  onChange={(e) => {
+                    setOpenProjectInput(e.target.value);
+                    if (openProjectError) setOpenProjectError(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !openProjectBusy) {
+                      void openProjectPath(openProjectInput);
+                    }
+                  }}
+                  placeholder="C:\path\to\project (absolute path)"
+                  disabled={!inTauri}
+                />
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => void openProjectPath(openProjectInput)}
+                  disabled={!inTauri || openProjectBusy}
+                >
+                  {openProjectBusy ? "Opening…" : "Open"}
                 </button>
-                <button type="button" className="btn" onClick={() => setNewProjectModal((s) => !s)} disabled={!inTauri}>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void handleOpenProjectPicker()}
+                  disabled={!inTauri || pickerBusy !== null}
+                  title={pickerBusy ? "Native folder dialog is already open (may be behind Relay)" : "Browse for an existing project folder"}
+                >
+                  {pickerBusy === "open" ? "Browsing…" : "Browse…"}
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    setNewProjectError(null);
+                    setNewProjectModal((s) => !s);
+                  }}
+                  disabled={!inTauri}
+                >
                   New project
                 </button>
                 {recentProjects.length > 0 && (
@@ -1999,28 +2177,97 @@ export function App() {
                     </button>
                   </>
                 ) : (
-                  <span className="hint">No folder selected (inline sandbox mode)</span>
+                  <span className="hint">No folder open</span>
                 )}
               </div>
+
+              {pickerBusy && (
+                <div className="hint" style={{ width: "100%", fontSize: 12 }}>
+                  Native folder dialog is open ({pickerBusy === "open" ? "Open project" : "Choose parent"}) — it may appear behind Relay on Windows. You can still type an absolute path directly and click <strong>Open</strong> or <strong>Create project</strong>.
+                </div>
+              )}
+              {openProjectError && (
+                <div role="alert" style={{ width: "100%", fontSize: 12, color: "var(--danger, #b91c1c)" }}>
+                  {openProjectError}
+                </div>
+              )}
             </div>
 
             {newProjectModal && (
               <div className="mcp-card">
                 <div className="diff-head">
                   <strong>Create new project folder</strong>
-                  <button type="button" className="btn btn-ghost" onClick={() => setNewProjectModal(false)}>Cancel</button>
-                </div>
-                <div style={{ display: "flex", gap: 8 }}>
-                  <input
-                    className="input"
-                    value={newProjectName}
-                    onChange={(e) => setNewProjectName(e.target.value)}
-                    placeholder="Project folder name"
-                  />
-                  <button type="button" className="btn btn-primary" onClick={() => void handleCreateProject()}>
-                    Choose parent &amp; create
+                  <button
+                    type="button"
+                    className="btn btn-ghost"
+                    onClick={() => {
+                      setNewProjectError(null);
+                      setNewProjectModal(false);
+                    }}
+                  >
+                    Cancel
                   </button>
                 </div>
+                <div style={{ display: "flex", gap: 8, marginBottom: 8, flexWrap: "wrap" }}>
+                  <input
+                    className="input"
+                    style={{ flex: "1 1 300px" }}
+                    aria-label="New project parent absolute path"
+                    value={newProjectParentPath}
+                    onChange={(e) => {
+                      setNewProjectParentPath(e.target.value);
+                      if (newProjectError) setNewProjectError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !createProjectBusy) {
+                        void handleCreateProject();
+                      }
+                    }}
+                    placeholder="Parent folder absolute path (e.g. C:\Projects)"
+                    disabled={!inTauri}
+                  />
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => void handleBrowseNewProjectParent()}
+                    disabled={!inTauri || pickerBusy !== null}
+                    title={pickerBusy ? "Native folder dialog is already open (may be behind Relay)" : "Browse for parent folder"}
+                  >
+                    {pickerBusy === "parent" ? "Browsing…" : "Browse parent…"}
+                  </button>
+                </div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <input
+                    className="input"
+                    style={{ flex: "1 1 220px" }}
+                    aria-label="New project folder name"
+                    value={newProjectName}
+                    onChange={(e) => {
+                      setNewProjectName(e.target.value);
+                      if (newProjectError) setNewProjectError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && !createProjectBusy) {
+                        void handleCreateProject();
+                      }
+                    }}
+                    placeholder="Project folder name"
+                    disabled={!inTauri}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    onClick={() => void handleCreateProject()}
+                    disabled={!inTauri || createProjectBusy}
+                  >
+                    {createProjectBusy ? "Creating…" : "Create project"}
+                  </button>
+                </div>
+                {newProjectError && (
+                  <div role="alert" style={{ marginTop: 8, fontSize: 12, color: "var(--danger, #b91c1c)" }}>
+                    {newProjectError}
+                  </div>
+                )}
                 <label className="hint" style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 8, cursor: "pointer" }}>
                   <input
                     type="checkbox"
@@ -2227,23 +2474,35 @@ export function App() {
                     {activeProject && gitInfo?.isGitRepo && (
                       <button
                         type="button"
-                        className="btn"
-                        onClick={() => void handleRunParallel()}
-                        disabled={!inTauri || !goal.trim()}
-                        title="Run 2 independent subtasks concurrently in separate sibling Git worktrees off the same base HEAD"
+                        className="btn btn-primary"
+                        onClick={() => void handleBuildWithTeam()}
+                        disabled={!inTauri || !goal.trim() || teamRunBusy}
+                        title="The Brain plans the work, you approve the plan, and AI employees build it in separate copies of your project"
                       >
-                        Run parallel (2 worktrees)
+                        {teamRunBusy ? "Starting…" : "Plan and build with the team"}
                       </button>
                     )}
-                    <button type="button" className="btn btn-primary" onClick={() => void handleRun()} disabled={!inTauri || !goal.trim()}>
-                      Run
+                    <button type="button" className={activeProject && gitInfo?.isGitRepo ? "btn" : "btn btn-primary"} onClick={() => void handleRun()} disabled={!inTauri || !goal.trim()}>
+                      {activeProject && gitInfo?.isGitRepo ? "Quick single change" : "Run"}
                     </button>
                   </div>
                 )}
               </div>
             </div>
 
-            <div className="steps-strip" aria-label="Pipeline status">
+            {inTauri && activeProject && gitInfo?.isGitRepo && (
+              <ProjectRunPanel
+                call={workerCall}
+                projectRoot={activeProject.rootPath}
+                runId={teamRunId}
+                onSelect={setTeamRunId}
+                onMerged={() => {
+                  void refreshHistory(activeProject.rootPath);
+                }}
+              />
+            )}
+
+            {!teamRunId && <div className="steps-strip" aria-label="Pipeline status">
               {([
                 ["manager", "Brain", shortProviderName(teamConfig.manager.primary.provider)],
                 ["builder", "Builder", assistedBuilderLabel ? "IDE MCP" : shortProviderName(teamConfig.builder.primary.provider)],
@@ -2261,7 +2520,7 @@ export function App() {
                   </div>
                 );
               })}
-            </div>
+            </div>}
 
             {activeProject && showMemoryPanel && (
               <div className="mcp-card" style={{ marginBottom: 12 }}>
@@ -2309,86 +2568,6 @@ export function App() {
                         )}
                       </div>
                     ))}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {parallelResult && (
-              <div
-                className={`notice ${parallelResult.status === "awaiting_merge_approval"
-                  ? "notice-ok"
-                  : parallelResult.status === "conflict_needs_resolution" || parallelResult.status === "paused_stale"
-                    ? "notice-warn"
-                    : "notice-err"
-                  }`}
-                style={{ marginTop: 10 }}
-              >
-                <div className="diff-head" style={{ flexWrap: "wrap", gap: 6 }}>
-                  <div>
-                    <strong>
-                      {parallelResult.status === "awaiting_merge_approval"
-                        ? "Parallel candidate verified — awaiting merge approval"
-                        : parallelResult.status === "conflict_needs_resolution"
-                          ? "Conflict detected — human resolution required"
-                          : `Parallel run: ${parallelResult.status.replace(/_/g, " ")}`}
-                    </strong>{" "}
-                    <span className="hint">
-                      {parallelResult.mode} · max concurrency {parallelResult.maxObservedConcurrency}/{parallelResult.concurrencyLimit}
-                      {parallelResult.baseHeadSha ? ` · base ${parallelResult.baseHeadSha.slice(0, 7)}` : ""}
-                      {parallelResult.crossProviderParallel
-                        ? ` · cross-provider (${(parallelResult.distinctBuilderProviders ?? []).join(" + ")})`
-                        : parallelResult.sameModelRoles
-                          ? " · same-model roles"
-                          : ""}
-                      {typeof parallelResult.concurrencyOverlapMs === "number" && parallelResult.concurrencyOverlapMs > 0
-                        ? ` · overlap ${parallelResult.concurrencyOverlapMs}ms`
-                        : ""}
-                      {parallelResult.fallbackOccurred ? " · fallback used" : ""}
-                      {" · main untouched"}
-                    </span>
-                  </div>
-                  {parallelResult.status === "awaiting_merge_approval" && !parallelMergeStatus?.startsWith("applied:") && (
-                    <button type="button" className="btn btn-primary" onClick={() => void handleApproveParallelMerge()}>
-                      Approve merge to main
-                    </button>
-                  )}
-                </div>
-                <div className="role-desc" style={{ marginTop: 4 }}>{parallelResult.summary}</div>
-                {parallelMergeStatus && <div className="hint" style={{ marginTop: 4 }}><strong>Merge:</strong> {parallelMergeStatus}</div>}
-                {parallelResult.conflictReport?.hasConflict && (
-                  <div style={{ marginTop: 6, fontSize: 12.5 }}>
-                    <strong>Overlapping file(s):</strong> {parallelResult.conflictReport.overlappingFiles.join(", ")}
-                    {parallelResult.conflictReport.details.map((d, i) => (
-                      <div key={i} className="hint">{d}</div>
-                    ))}
-                  </div>
-                )}
-                <div className="card-list" style={{ marginTop: 8 }}>
-                  {parallelResult.workers.map((w) => (
-                    <div key={w.subtaskId} className="kv-row" style={{ padding: "5px 0" }}>
-                      <div>
-                        <span className="kv-key">{w.subtaskId}</span>{" "}
-                        <span className="hint">wave {w.wave} · {w.provider ? `${w.provider}/${w.modelId}` : "unassigned"}</span>
-                        {w.branchName && <span className="mono hint" style={{ fontSize: 11 }}> · {w.branchName}</span>}
-                        {w.changedFiles.length > 0 && <span className="hint"> · files: {w.changedFiles.join(", ")}</span>}
-                        {w.error && <div className="hint">{w.error}</div>}
-                      </div>
-                      <span className={`badge ${w.status === "completed" ? "badge-ok" : w.status === "skipped" || w.status === "cancelled" ? "badge-warn" : "badge-err"}`}>
-                        {w.status} ({formatDuration(w.durationMs)})
-                      </span>
-                    </div>
-                  ))}
-                </div>
-                {parallelResult.combinedTestResult && (
-                  <pre className="mono-block" style={{ marginTop: 8 }}>
-                    {`Combined candidate: ${parallelResult.combinedTestResult.commandLabel} — exit ${parallelResult.combinedTestResult.exitCode ?? "timeout"} (${parallelResult.combinedTestResult.durationMs}ms)\n${(parallelResult.combinedTestResult.stdout || parallelResult.combinedTestResult.stderr || "").slice(0, 600)}`}
-                  </pre>
-                )}
-                {parallelResult.reviewerNote && (
-                  <div className="hint" style={{ marginTop: 6 }}>
-                    <strong>Review ({parallelResult.reviewerNote.provider}/{parallelResult.reviewerNote.modelId}, not test execution):</strong>{" "}
-                    {parallelResult.reviewerNote.verdict} — {parallelResult.reviewerNote.summary}
                   </div>
                 )}
               </div>
@@ -2498,12 +2677,35 @@ export function App() {
                       type="button"
                       className="btn btn-primary"
                       onClick={() => void handleApproveAndApply()}
-                      disabled={repairBusy || !activeProject || runResult.patchPreview.staleCount > 0}
+                      disabled={
+                        repairBusy ||
+                        !activeProject ||
+                        runResult.patchPreview.staleCount > 0 ||
+                        runResult.patchPreview.patchId === settledPatchId
+                      }
                     >
-                      {repairBusy ? "Applying & testing..." : "Approve & Apply + Run Tests"}
+                      {repairBusy
+                        ? "Applying & testing..."
+                        : runResult.patchPreview.patchId === settledPatchId
+                          ? "Already submitted"
+                          : "Approve & Apply + Run Tests"}
                     </button>
                   </div>
                 </div>
+                {latestReview ? (
+                  <div
+                    className={`notice ${latestReview.status === "approved" ? "notice-ok" : "notice-warn"}`}
+                    style={{ marginTop: 8 }}
+                  >
+                    <strong>
+                      {latestReview.status === "approved" ? "Reviewer approved" : "Reviewer requested changes"}
+                    </strong>{" "}
+                    ({latestReview.provider}/{latestReview.modelId}; a review is not a test run)
+                    <div style={{ marginTop: 4, whiteSpace: "pre-wrap" }}>{latestReview.content.slice(0, 1200)}</div>
+                  </div>
+                ) : (
+                  <div className="hint" style={{ marginTop: 8 }}>No reviewer checked this change.</div>
+                )}
 
                 {runResult.patchPreview.files.map((f) => (
                   <pre key={f.relPath} className="diff-pre">
@@ -2519,6 +2721,10 @@ export function App() {
                 ))}
               </div>
             )}
+
+
+
+            {rollbackNotice && <div className="notice notice-warn">{rollbackNotice}</div>}
 
             {/* Real Test Execution & Repair Summary */}
             {repairResult && (
@@ -2558,6 +2764,13 @@ export function App() {
                       </button>
                     )}
                   </div>
+                  {repairResult.repairNotes.length > 0 && (
+                    <ul className="hint" style={{ margin: "8px 0 0", paddingLeft: 18 }}>
+                      {repairResult.repairNotes.map((note, i) => (
+                        <li key={i}>{note}</li>
+                      ))}
+                    </ul>
+                  )}
                   {repairResult.testResults.map((t, i) => (
                     <pre key={i} className="mono-block" style={{ marginTop: 8 }}>
                       {`${t.commandLabel} — exit ${t.exitCode ?? "timeout"} (${t.durationMs}ms)\n${(t.stdout || t.stderr || "").slice(0, 700)}`}
@@ -2611,35 +2824,35 @@ export function App() {
               <aside className="workspace-rail" aria-label="Workspace context">
                 <div className="rail-card">
                   <div className="rail-title">
-                    <span>Workspace snapshot</span>
+                    <span>This project</span>
                     <span className={`badge ${activeProject ? "badge-ok" : ""}`}>
-                      {activeProject ? "Scoped" : "Sandbox"}
+                      {activeProject ? "Open" : "No folder open"}
                     </span>
                   </div>
                   <div className="rail-stat-grid">
                     <div className="rail-stat">
                       <span className="rail-stat-val">{projectScan?.fileCount ?? 0}</span>
-                      <span className="rail-stat-lbl">Files scanned</span>
+                      <span className="rail-stat-lbl">Files Relay can read</span>
                     </div>
                     <div className="rail-stat">
                       <span className="rail-stat-val">{projectScan?.excludedSecretsCount ?? 0}</span>
-                      <span className="rail-stat-lbl">Secrets excluded</span>
+                      <span className="rail-stat-lbl">Secret files kept private</span>
                     </div>
                     <div className="rail-stat">
                       <span className="rail-stat-val">{projectMemory.length}</span>
-                      <span className="rail-stat-lbl">Memory items</span>
+                      <span className="rail-stat-lbl">Notes remembered</span>
                     </div>
                     <div className="rail-stat">
                       <span className="rail-stat-val">
                         {reviewShares.filter((s) => s.status === "pending").length + ideShares.filter((s) => s.status === "pending").length}
                       </span>
-                      <span className="rail-stat-lbl">Pending MCP</span>
+                      <span className="rail-stat-lbl">Waiting for another app</span>
                     </div>
                   </div>
                   <div className="hint" style={{ fontSize: 12 }}>
                     {activeProject
-                      ? "Changes stay gated behind diff review and real host tests."
-                      : "Inline mode runs synthetic checks without touching disk."}
+                      ? "Nothing changes in this folder until you approve it."
+                      : "Open a folder to let the team work on real files."}
                   </div>
                 </div>
 
@@ -2694,9 +2907,9 @@ export function App() {
                 <div className="mcp-card">
                   <div className="diff-head" style={{ gap: 6 }}>
                     <div>
-                      <strong style={{ fontSize: 13 }}>External MCP reviews</strong>
+                      <strong style={{ fontSize: 13 }}>Second opinion from Claude Desktop</strong>
                       <div className="hint" style={{ fontSize: 11.5 }}>
-                        {reviewShares.filter((s) => s.status === "pending").length} pending · {reviewFindings.length} finding(s) · review only
+                        {reviewShares.filter((s) => s.status === "pending").length} waiting, {reviewFindings.length} received. Claude Desktop reads a change you share and comments on it. It cannot edit files.
                       </div>
                     </div>
                     <div style={{ display: "flex", gap: 4 }}>
@@ -2705,8 +2918,8 @@ export function App() {
                       </button>
                     </div>
                   </div>
-                  <button type="button" className="btn" onClick={() => void handleCreateSyntheticReviewShare()}>
-                    Synthetic review example
+                  <button type="button" className="btn" disabled={!inTauri} onClick={() => void handleCreateSyntheticReviewShare()}>
+                    Try with an example
                   </button>
                   {reviewShares.slice(0, 4).map((sh) => (
                     <div key={sh.id} className="kv-row" style={{ padding: "6px 0" }}>
@@ -2745,9 +2958,9 @@ export function App() {
                 <div className="mcp-card">
                   <div className="diff-head" style={{ gap: 6 }}>
                     <div>
-                      <strong style={{ fontSize: 13 }}>IDE-initiated MCP tasks</strong>
+                      <strong style={{ fontSize: 13 }}>Work done in your editor</strong>
                       <div className="hint" style={{ fontSize: 11.5 }}>
-                        {ideShares.filter((s) => s.status === "pending").length} pending · {ideProposals.length} proposal(s)
+                        {ideShares.filter((s) => s.status === "pending").length} waiting, {ideProposals.length} received. Share your goal, let the agent in your editor write the code, then approve it here.
                       </div>
                     </div>
                     <button type="button" className="btn btn-ghost" onClick={() => void refreshIdeMcp()}>
@@ -2756,15 +2969,15 @@ export function App() {
                   </div>
                   <div className="hint" style={{ fontSize: 11.5 }}>
                     {acpStatus?.status === "available"
-                      ? "Managed `agy acp` available (autonomous)"
-                      : "Client-initiated mode (`agy` not on PATH; IDE launcher is NOT ACP)"}
+                      ? "Relay can start Antigravity by itself."
+                      : "Start the work from inside your editor. Relay cannot start it for you."}
                   </div>
                   <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                     <button type="button" className="btn" onClick={() => void handleShareIdeTask(false)} disabled={!activeProject || !goal.trim()}>
                       Share goal
                     </button>
-                    <button type="button" className="btn" onClick={() => void handleShareIdeTask(true)}>
-                      Synthetic task
+                    <button type="button" className="btn" disabled={!inTauri} onClick={() => void handleShareIdeTask(true)}>
+                      Try with an example
                     </button>
                   </div>
                   {ideShares.slice(0, 3).map((s) => (
@@ -2806,15 +3019,19 @@ export function App() {
                 <div className="page-intro">
                   <h1>Your team</h1>
                   <p>
-                    Pick your IDE and assign separate Brain, Builder, and Reviewer models. Detecting an IDE never guarantees account model access.
+                    Choose who plans, who builds and who reviews. Everything works with the local model alone.
                   </p>
                 </div>
 
+                {connected
+                  ? <EmployeesPanel key={teamVersion} call={workerCall} onAddEndpoint={() => setSettingsOpen(true)} />
+                  : <div className="notice notice-inline"><span>{scan.note ? `Relay's helper did not answer. ${scan.note}` : "Connecting to Relay's helper…"}</span>{scan.note && <button type="button" className="btn" onClick={() => void refreshEnvironment()}>Try again</button>}</div>}
+
                 <div className="section">
                   <div className="section-head">
-                    <h2 className="section-title">1. Choose IDE</h2>
-                    <button type="button" className="btn btn-ghost" onClick={() => void refreshEnvironment()} disabled={!inTauri}>
-                      Rescan
+                    <h2 className="section-title">Editors on this computer</h2>
+                    <button type="button" className="btn" onClick={() => void rescanTools()} disabled={scan.busy}>
+                      {scan.busy ? "Scanning…" : "Rescan"}
                     </button>
                   </div>
                   <div className="ide-strip">
@@ -2828,23 +3045,27 @@ export function App() {
                         <span className={`dot ${ide.running ? "dot-green" : ide.installed ? "dot-amber" : ""}`} />
                         <span>{ide.ideLabel}</span>
                         <span style={{ fontSize: 11.5, opacity: 0.7 }}>
-                          {ide.running ? "open" : ide.installed ? "installed" : "missing"}
+                          {ide.running ? "open" : ide.installed ? "installed" : "not found"}
                         </span>
                       </button>
                     ))}
                   </div>
+                  {scan.note && <p className="hint" role="status">{scan.note}</p>}
                   {activeIdeProfile && (
                     <p className="hint">{activeIdeProfile.setupNote}</p>
                   )}
                 </div>
 
+                <details className="fold fold-page">
+                <summary>Quick changes, Claude Desktop and command-line tools <span>optional</span></summary>
+
                 <div className="section">
-                  <h2 className="section-title">2. Assign roles</h2>
+                  <h2 className="section-title">Models for quick single changes</h2>
                   <div className="card-list">
                     <div className="roster-row">
                       <div>
                         <div className="role-name">Brain (Planner)</div>
-                        <div className="role-desc">Default: local Ollama qwen3.5:4b; optional 32B cloud in Settings</div>
+                        <div className="role-desc">Plans the change. Add a 32B model in Settings.</div>
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                         <label className="hint" style={{ display: "flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
@@ -2864,7 +3085,7 @@ export function App() {
                     <div className="roster-row">
                       <div>
                         <div className="role-name">Builder</div>
-                        <div className="role-desc">No silent fallback if an IDE MCP builder is selected</div>
+                        <div className="role-desc">Writes the code</div>
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                         <label className="hint" style={{ display: "flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
@@ -2888,7 +3109,7 @@ export function App() {
                     <div className="roster-row">
                       <div>
                         <div className="role-name">Reviewer</div>
-                        <div className="role-desc">Independent critique (never replaces real tests)</div>
+                        <div className="role-desc">Reads the result. The tests still run.</div>
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                         <label className="hint" style={{ display: "flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
@@ -2935,7 +3156,7 @@ export function App() {
 
                 {/* Claude Desktop & Antigravity IDE MCP — side-by-side grid */}
                 <div className="section">
-                  <h2 className="section-title">3. Client-initiated MCP integrations</h2>
+                  <h2 className="section-title">Connections through MCP</h2>
                   <div className="team-grid">
                     <div className="mcp-card">
                     <div className="diff-head">
@@ -3093,8 +3314,8 @@ export function App() {
 
                 <div className="section">
                   <div className="diff-head" style={{ flexWrap: "wrap", gap: 6 }}>
-                    <h2 className="section-title" style={{ margin: 0 }}>4. Adapter status (detected vs configured vs cooldown vs ready)</h2>
-                    <button type="button" className="btn btn-ghost" onClick={() => void refreshEnvironment()} disabled={!inTauri}>
+                    <h2 className="section-title" style={{ margin: 0 }}>Connection status</h2>
+                    <button type="button" className="btn btn-ghost" onClick={() => void refreshEnvironment()} disabled={!connected}>
                       Refresh discovery
                     </button>
                   </div>
@@ -3162,6 +3383,7 @@ export function App() {
                     })}
                   </div>
                 </div>
+                </details>
               </>
             )}
 
@@ -3266,39 +3488,19 @@ export function App() {
                 <button type="button" className="btn btn-ghost" onClick={() => setSettingsOpen(false)}>Done</button>
               </div>
 
-              <div className="drawer-section">
-                <h3>Test resilience &amp; recovery</h3>
-                <select className="select" value={simulateFailRole} onChange={(e) => setSimulateFailRole(e.target.value as typeof simulateFailRole)}>
-                  <option value="none">No simulated outage</option>
-                  <option value="manager">Simulate Brain outage (test supervisor fallback)</option>
-                  <option value="builder">Simulate Builder outage</option>
-                  <option value="reviewer">Simulate Reviewer outage</option>
-                </select>
-                <label className="hint" style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
-                  <input type="checkbox" checked={simulateCrash} onChange={(e) => setSimulateCrash(e.target.checked)} />
-                  Simulate crash checkpoint before disk write
-                </label>
-              </div>
+              <EndpointSettings
+                call={workerCall}
+                connected={connected}
+                inTauri={inTauri}
+                onSaved={(url, model) => {
+                  setCustomUrl(url);
+                  setCustomModel(model);
+                  setTeamVersion((v) => v + 1);
+                }}
+              />
 
-              <div className="drawer-section">
-                <h3>Optional cloud 32B Brain (Kaggle / Colab / LM Studio)</h3>
-                <p className="hint">HTTPS OpenAI-compatible endpoint. Falls back to local Ollama automatically if unreachable. OpenRouter disallowed.</p>
-                <input className="input" value={customUrl} onChange={(e) => setCustomUrl(e.target.value)} placeholder="https://your-endpoint/v1" />
-                <input className="input" value={customModel} onChange={(e) => setCustomModel(e.target.value)} placeholder="qwen3-32b" />
-              </div>
-
-              <div className="drawer-section">
-                <h3>Workflow diagram</h3>
-                <button type="button" className="btn" onClick={() => setShowFlowInDrawer((s) => !s)}>
-                  {showFlowInDrawer ? "Hide diagram" : "Show diagram"}
-                </button>
-                {showFlowInDrawer && (
-                  <WorkflowCanvas graph={flowGraph} steps={flowSteps} activeNodeId={activeRole} selectedNodeId={null} onSelectNode={() => { }} />
-                )}
-              </div>
-
-              <div className="drawer-section">
-                <h3>Manual handoff</h3>
+              <details className="drawer-section">
+                <summary>Use a chat app by hand<span>Copy a brief into any AI chat, then paste its answer back</span></summary>
                 <select className="select" value={handoffTarget} onChange={(e) => setHandoffTarget(e.target.value as ConnectorDescriptor["id"])}>
                   {connectors.filter((c) => c.mode === "manual_assisted").map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
                 </select>
@@ -3310,10 +3512,34 @@ export function App() {
                 <textarea className="textarea textarea-mono" value={pastedReply} onChange={(e) => setPastedReply(e.target.value)} placeholder="Paste reply here to verify..." />
                 <button type="button" className="btn" onClick={() => void handleIngestPaste()} disabled={!inTauri || !pastedReply.trim()}>Check reply</button>
                 {pasteNotice && <p className="hint">{pasteNotice}</p>}
-              </div>
+              </details>
 
-              <div className="drawer-section">
-                <h3>System status</h3>
+              <details className="drawer-section">
+                <summary>Team diagram<span>See who hands work to whom</span></summary>
+                <button type="button" className="btn" onClick={() => setShowFlowInDrawer((s) => !s)}>
+                  {showFlowInDrawer ? "Hide diagram" : "Show diagram"}
+                </button>
+                {showFlowInDrawer && (
+                  <WorkflowCanvas graph={flowGraph} steps={flowSteps} activeNodeId={activeRole} selectedNodeId={null} onSelectNode={() => { }} />
+                )}
+              </details>
+
+              <details className="drawer-section">
+                <summary>Practice a failure<span>Pretend a model or the app stopped, to see how Relay recovers</span></summary>
+                <select className="select" value={simulateFailRole} onChange={(e) => setSimulateFailRole(e.target.value as typeof simulateFailRole)}>
+                  <option value="none">No simulated outage</option>
+                  <option value="manager">Simulate Brain outage (test supervisor fallback)</option>
+                  <option value="builder">Simulate Builder outage</option>
+                  <option value="reviewer">Simulate Reviewer outage</option>
+                </select>
+                <label className="hint" style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+                  <input type="checkbox" checked={simulateCrash} onChange={(e) => setSimulateCrash(e.target.checked)} />
+                  Simulate crash checkpoint before disk write
+                </label>
+              </details>
+
+              <details className="drawer-section">
+                <summary>Status and logs<span>For finding out what went wrong</span></summary>
                 <div>
                   <div className="kv-row"><span className="kv-key">App</span><span className="kv-val">{appVersion ?? "browser"}</span></div>
                   <div className="kv-row"><span className="kv-key">Local helper</span><span className="kv-val">{worker?.state ?? "stopped"}{worker?.pid ? ` (${worker.pid})` : ""}</span></div>
@@ -3322,13 +3548,13 @@ export function App() {
                   {(snapshot?.agents ?? []).map((a) => <div key={a.id} className="kv-row"><span className="kv-key">{a.label}</span><span className="kv-val">{a.cliStatus}</span></div>)}
                 </div>
                 <div style={{ display: "flex", gap: 8 }}>
-                  <button type="button" className="btn" onClick={() => void refreshEnvironment()} disabled={!inTauri}>Refresh</button>
+                  <button type="button" className="btn" onClick={() => void refreshEnvironment()} disabled={!connected}>Refresh</button>
                   <button type="button" className="btn" onClick={() => void handleRestartWorker()} disabled={!inTauri || Boolean(activeRunId)}>Restart helper</button>
                 </div>
                 <pre className="mono-block" style={{ maxHeight: 160, overflowY: "auto" }}>
                   {diagnostics.slice(-20).reverse().map((ev) => `${formatClock(ev.timestamp)} [${ev.level}] ${ev.message}`).join("\n") || "No events yet."}
                 </pre>
-              </div>
+              </details>
             </aside>
           </div>
         )}

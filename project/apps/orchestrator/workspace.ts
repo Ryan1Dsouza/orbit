@@ -463,6 +463,18 @@ export function applyApprovedPatch(
   }
 }
 
+/** Folds a later patch into an earlier snapshot, so one rollback undoes both. */
+export function mergeRollbackSnapshots(first: RollbackSnapshot, later: RollbackSnapshot): RollbackSnapshot {
+  const entries = new Map(first.entries.map((e) => [e.relPath, { ...e }]));
+  for (const e of later.entries) {
+    const known = entries.get(e.relPath);
+    if (known) known.appliedSha256 = e.appliedSha256;
+    else entries.set(e.relPath, { ...e });
+  }
+  return { ...first, entries: Array.from(entries.values()) };
+}
+
+/** Restores pre-patch files. A file changed since Relay wrote it is left alone and reported as skipped. */
 export function rollbackPatch(snapshot: RollbackSnapshot): {
   restored: string[];
   removed: string[];
@@ -475,6 +487,10 @@ export function rollbackPatch(snapshot: RollbackSnapshot): {
 
   for (const entry of snapshot.entries) {
     const { absPath, relPath } = validateRelPath(rootReal, entry.relPath);
+    if (existsSync(absPath) && sha256Text(readFileSync(absPath, "utf8")) !== entry.appliedSha256) {
+      skipped.push(relPath);
+      continue;
+    }
     if (entry.existed && entry.previousContent !== null) {
       writeFileSync(absPath, entry.previousContent, "utf8");
       restored.push(relPath);
@@ -563,6 +579,39 @@ export function detectApprovedTestRunners(rootDir: string): ApprovedTestRunnerIn
   ];
 }
 
+/** True when a file could fail on its own: it asserts, throws or sets an exit code. */
+function containsChecks(absPath: string): boolean {
+  try {
+    return /\bassert|\bexpect\s*\(|\bthrow\b|process\.exit/.test(readFileSync(absPath, "utf8"));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether a zero exit code is backed by at least one passing check. `node --test` reports a file
+ * that registers no tests as one passing test named after the file, so those are discounted.
+ */
+function ranAnyCheck(root: string, commandId: ApprovedTestCommandId, stdout: string, scriptAbs: string | null): boolean {
+  const summaries = Array.from(stdout.matchAll(/^[ℹ#]\s*pass\s+(\d+)/gim));
+  const last = summaries[summaries.length - 1];
+  if (last) {
+    const emptyFiles = Array.from(stdout.matchAll(/^(?:✔|ok \d+ -)\s+(\S.*?\.[cm]?[jt]s)(?:\s+\([\d.]+ms\))?\s*$/gm)).filter(
+      (m) => !containsChecks(path.resolve(root, m[1]!)),
+    ).length;
+    return Number(last[1]) - emptyFiles > 0;
+  }
+  if (commandId === "node-script") return scriptAbs !== null && containsChecks(scriptAbs);
+  return commandId === "vitest";
+}
+
+/** Keeps both ends of a long log: failures are usually at the top and the summary at the bottom. */
+function clipLog(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const half = Math.floor(max / 2);
+  return `${text.slice(0, half)}\n… ${text.length - 2 * half} characters omitted …\n${text.slice(-half)}`;
+}
+
 /**
  * Executes ONLY strictly allowlisted deterministic test commands with `shell: false`,
  * closed stdin, bounded timeout, and redacted output logs.
@@ -586,6 +635,7 @@ export function runApprovedProjectTest(
   let executable: string;
   let args: string[];
   let commandLabel: string;
+  let scriptAbs: string | null = null;
 
   if (request.commandId === "node-test") {
     executable = process.execPath;
@@ -610,6 +660,7 @@ export function runApprovedProjectTest(
     if (!existsSync(absPath)) {
       throw new Error(`Test script not found: ${relPath}`);
     }
+    scriptAbs = absPath;
     executable = process.execPath;
     args = [absPath];
     commandLabel = `node ${relPath}`;
@@ -643,14 +694,11 @@ export function runApprovedProjectTest(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      const safeOut = redactSecrets(stdout).slice(0, 12_000);
-      const zeroTestsRan =
-        request.commandId === "node-test" &&
-        /(?:[ℹ#]\s*tests\s+0\b)/i.test(safeOut) &&
-        !/(?:[ℹ#]\s*pass\s+[1-9])/i.test(safeOut);
+      const safeOut = clipLog(redactSecrets(stdout), 12_000);
+      const zeroTestsRan = exitCode === 0 && !ranAnyCheck(rootReal, request.commandId, stdout, scriptAbs);
       const baseErr = redactSecrets(stderr).slice(0, 5_600);
       const safeErr = zeroTestsRan
-        ? `${baseErr ? `${baseErr}\n` : ""}No tests were executed (node --test reported 0 tests). Relay refuses to mark 0 tests as passed.`
+        ? `${baseErr ? `${baseErr}\n` : ""}No tests were executed (${commandLabel} reported 0 tests that ran). Relay refuses to mark 0 tests as passed.`
         : baseErr;
       const passed = !timedOut && exitCode === 0 && !zeroTestsRan;
       const result: ProjectTestResult = {
@@ -719,7 +767,8 @@ export function runApprovedProjectTest(
     }, timeoutMs);
 
     child.stdout?.on("data", (c: Buffer | string) => {
-      if (stdout.length < 32_000) stdout += c.toString();
+      stdout += c.toString();
+      if (stdout.length > 400_000) stdout = `${stdout.slice(0, 100_000)}\n${stdout.slice(-100_000)}`;
     });
     child.stderr?.on("data", (c: Buffer | string) => {
       if (stderr.length < 16_000) stderr += c.toString();

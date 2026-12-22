@@ -1,3 +1,4 @@
+import { existsSync, readFileSync } from "node:fs";
 import { z } from "zod";
 import { discoverAgents, resolveOfficialCliLaunch } from "./discovery.js";
 import { loadScopedApiKey, type ScopedKeyLoaderOptions } from "./envLoader.js";
@@ -7,6 +8,7 @@ import {
   PREFERRED_OLLAMA_MODEL,
   type FetchLike,
 } from "./ollama.js";
+import { CutOffError } from "./failures.js";
 import type { OpenCodeRunner } from "./opencode.js";
 import {
   assignEmployeeForSubtask,
@@ -31,11 +33,14 @@ import {
   type VerificationResult,
 } from "./verifier.js";
 import { GEMINI_FLASH_ENDPOINT, GEMINI_FLASH_MODEL, GROQ_CHAT_ENDPOINT, GROQ_MODEL } from "./workflowDraft.js";
+import { screenRepairEdits } from "./repairPolicy.js";
 import {
   applyApprovedPatch,
+  mergeRollbackSnapshots,
   previewPatch,
   runApprovedProjectTest,
   scanWorkspaceContext,
+  sha256Text,
   validateRelPath,
   type ApprovedTestCommandId,
   type PatchFileEdit,
@@ -80,6 +85,8 @@ export const CustomOpenAiConfigSchema = z.strictObject({
   baseUrl: z.string().url().max(300),
   modelId: z.string().min(1).max(160),
   label: z.string().min(1).max(80).default("Custom OpenAI-Compatible (Kaggle / Colab / LM Studio)"),
+  /** For Qwen3 and similar on llama.cpp, vLLM or SGLang: answer directly instead of thinking first. Other servers may refuse the field. */
+  disableThinking: z.boolean().optional(),
 });
 export type CustomOpenAiConfig = z.infer<typeof CustomOpenAiConfigSchema>;
 
@@ -248,15 +255,14 @@ export function extractProposedFileEdits(
 ): { edits: PatchFileEdit[]; rejectedPaths: string[] } {
   const byPath = new Map<string, PatchFileEdit>();
   const rejectedPaths: string[] = [];
-  const ctx = scanWorkspaceContext(rootDir, { maxFiles: 120, maxBytesPerFile: 20_000, maxTotalBytes: 200_000 });
-  const hashMap = new Map(ctx.files.map((f) => [f.relPath, f.sha256]));
 
   const addEdit = (rawRel: string, content: string) => {
     try {
-      const { relPath } = validateRelPath(rootDir, rawRel.trim());
+      const { absPath, relPath } = validateRelPath(rootDir, rawRel.trim());
       byPath.set(relPath, {
         relPath,
-        expectedSha256: hashMap.get(relPath) ?? null,
+        // Read from disk, not from the bounded context scan, which omits files in large checkouts.
+        expectedSha256: existsSync(absPath) ? sha256Text(readFileSync(absPath, "utf8")) : null,
         newContent: content.endsWith("\n") ? content : `${content}\n`,
       });
     } catch {
@@ -310,7 +316,7 @@ function isLoopbackHost(hostname: string): boolean {
   return ["127.0.0.1", "localhost", "::1", "[::1]"].includes(hostname.toLowerCase());
 }
 
-function validateCustomEndpointUrl(rawUrl: string): URL {
+export function validateCustomEndpointUrl(rawUrl: string): URL {
   const parsed = new URL(rawUrl);
   if (/openrouter/i.test(parsed.hostname)) {
     throw new Error("OpenRouter is disallowed by project policy (DECISIONS.md #7).");
@@ -344,7 +350,14 @@ export async function callSingleTarget(options: {
   onChunk?: (chunk: string) => void;
   loaderOptions?: ScopedKeyLoaderOptions;
   customEndpoint?: CustomOpenAiConfig | null;
-}): Promise<{ text: string; tokens?: { input: number; output: number } }> {
+  /** Room for the reply. The defaults suit short reviews, not whole files. */
+  maxOutputTokens?: number;
+  /** Local models only: prompt plus reply. Ollama silently drops the start of longer prompts. */
+  contextTokens?: number;
+  /** Constrains the reply to this JSON schema where the provider supports it. */
+  jsonSchema?: unknown;
+  temperature?: number;
+}): Promise<{ text: string; tokens?: { input: number; output: number }; model?: string }> {
   const combined = new AbortController();
   const onParentAbort = () => combined.abort();
   options.signal.addEventListener("abort", onParentAbort, { once: true });
@@ -454,7 +467,12 @@ export async function callSingleTarget(options: {
           stream: false,
           keep_alive: "10m",
           ...(options.target.modelId === PREFERRED_OLLAMA_MODEL ? { think: false } : {}),
-          options: { temperature: 0.2, num_predict: 512 },
+          ...(options.jsonSchema ? { format: options.jsonSchema } : {}),
+          options: {
+            temperature: options.temperature ?? 0.2,
+            num_predict: options.maxOutputTokens ?? 512,
+            ...(options.contextTokens ? { num_ctx: options.contextTokens } : {}),
+          },
           messages: [
             { role: "system", content: options.system },
             { role: "user", content: options.user },
@@ -466,12 +484,16 @@ export async function callSingleTarget(options: {
         throw new Error(`Ollama HTTP ${res.status}`);
       }
       const data = (await res.json()) as {
+        done_reason?: unknown;
         message?: { content?: unknown };
         prompt_eval_count?: unknown;
         eval_count?: unknown;
       };
       const text = typeof data.message?.content === "string" ? data.message.content.trim() : "";
       if (!text) throw new Error("Ollama returned empty text.");
+      if (options.maxOutputTokens && data.done_reason === "length") {
+        throw new CutOffError(options.maxOutputTokens, text);
+      }
       return {
         text,
         tokens: {
@@ -496,8 +518,9 @@ export async function callSingleTarget(options: {
         },
         body: JSON.stringify({
           model: groqModel,
-          temperature: 0.2,
-          max_tokens: 900,
+          temperature: options.temperature ?? 0.2,
+          max_tokens: options.maxOutputTokens ?? 900,
+          ...(options.jsonSchema ? { response_format: { type: "json_object" } } : {}),
           ...(/gpt-oss/i.test(groqModel) ? { reasoning_effort: "low" } : {}),
           messages: [
             { role: "system", content: options.system },
@@ -551,8 +574,9 @@ export async function callSingleTarget(options: {
           systemInstruction: { parts: [{ text: options.system }] },
           contents: [{ role: "user", parts: [{ text: options.user }] }],
           generationConfig: {
-            temperature: 0.2,
-            maxOutputTokens: 900,
+            temperature: options.temperature ?? 0.2,
+            maxOutputTokens: options.maxOutputTokens ?? 900,
+            ...(options.jsonSchema ? { responseMimeType: "application/json" } : {}),
           },
         }),
         signal: combined.signal,
@@ -591,8 +615,12 @@ export async function callSingleTarget(options: {
       },
       body: JSON.stringify({
         model: options.target.modelId || options.customEndpoint.modelId,
-        temperature: 0.2,
-        max_tokens: 900,
+        temperature: options.temperature ?? 0.2,
+        max_tokens: options.maxOutputTokens ?? 900,
+        ...(options.jsonSchema
+          ? { response_format: { type: "json_schema", json_schema: { name: "reply", schema: options.jsonSchema } } }
+          : {}),
+        ...(options.customEndpoint.disableThinking ? { chat_template_kwargs: { enable_thinking: false } } : {}),
         messages: [
           { role: "system", content: options.system },
           { role: "user", content: options.user },
@@ -605,18 +633,30 @@ export async function callSingleTarget(options: {
       throw new Error(`Custom endpoint HTTP ${res.status}: ${body || res.statusText}`);
     }
     const data = (await res.json()) as {
-      choices?: Array<{ message?: { content?: unknown } }>;
+      choices?: Array<{ message?: { content?: unknown }; finish_reason?: string }>;
+      model?: unknown;
+      usage?: { prompt_tokens?: unknown; completion_tokens?: unknown };
     };
+    // Reasoning models write their thoughts first. Only what follows is the answer.
     const text =
       typeof data.choices?.[0]?.message?.content === "string"
-        ? data.choices[0].message.content.trim()
+        ? data.choices[0].message.content.replace(/^\s*<think>[\s\S]*?<\/think>/, "").trim()
         : "";
+    if (options.maxOutputTokens && data.choices?.[0]?.finish_reason === "length") {
+      // An unfinished thought is not an answer.
+      throw new CutOffError(options.maxOutputTokens, text.startsWith("<think>") ? "" : text);
+    }
     if (!text) throw new Error("Custom endpoint returned empty text.");
-    return { text };
+    const count = (n: unknown) => (typeof n === "number" ? n : 0);
+    return {
+      text, tokens: { input: count(data.usage?.prompt_tokens), output: count(data.usage?.completion_tokens) },
+      ...(typeof data.model === "string" ? { model: data.model.slice(0, 160) } : {}),
+    };
   } catch (err) {
     if (options.signal.aborted) {
       throw new Error("Run cancelled by user.");
     }
+    if (err instanceof CutOffError) throw err;
     if (err instanceof Error && (err.name === "AbortError" || /abort/i.test(err.message))) {
       throw new Error(`Timed out after ${Math.round(options.timeoutMs / 1000)}s.`);
     }
@@ -2066,7 +2106,8 @@ export class TeamOrchestrator {
     targetRoot: string;
     historyProjectRoot: string;
     worktreeId: string | null;
-    mainTouched: false;
+    /** True when approved files were written to the project folder itself rather than a worktree. */
+    mainTouched: boolean;
     repairRounds: number;
     appliedFiles: string[];
     rollbackSnapshots: RollbackSnapshot[];
@@ -2136,7 +2177,7 @@ export class TeamOrchestrator {
         targetRoot: cleanRoot,
         historyProjectRoot,
         worktreeId: resolvedWorktreeId,
-        mainTouched: false,
+        mainTouched: !boundWt && appliedFiles.length > 0,
         repairRounds: 0,
         appliedFiles: [],
         rollbackSnapshots: [],
@@ -2193,7 +2234,7 @@ export class TeamOrchestrator {
         targetRoot: cleanRoot,
         historyProjectRoot,
         worktreeId: resolvedWorktreeId,
-        mainTouched: false,
+        mainTouched: !boundWt && appliedFiles.length > 0,
         repairRounds: 0,
         appliedFiles,
         rollbackSnapshots,
@@ -2290,7 +2331,7 @@ export class TeamOrchestrator {
         targetRoot: cleanRoot,
         historyProjectRoot,
         worktreeId: resolvedWorktreeId,
-        mainTouched: false,
+        mainTouched: !boundWt && appliedFiles.length > 0,
         repairRounds: 0,
         appliedFiles,
         rollbackSnapshots,
@@ -2310,6 +2351,7 @@ export class TeamOrchestrator {
     let lastInterruptionKind: "timeout" | "quota_exhausted" | "process_crash" | null = null;
     let lastInterruptionReason = "";
     const failedProviders = new Set<string>();
+    let refusedRepairs: string[] = [];
 
     const saveInterruptedCheckpoint = (
       faultKind: "timeout" | "quota_exhausted" | "process_crash",
@@ -2421,7 +2463,7 @@ export class TeamOrchestrator {
             targetRoot: cleanRoot,
             historyProjectRoot,
             worktreeId: resolvedWorktreeId,
-            mainTouched: false,
+            mainTouched: !boundWt && appliedFiles.length > 0,
             repairRounds: r - 1,
             appliedFiles: Array.from(new Set(appliedFiles)),
             rollbackSnapshots,
@@ -2439,6 +2481,9 @@ export class TeamOrchestrator {
       const contextText = ws.files
         .map((f) => `--- FILE: ${f.relPath} (sha256:${f.sha256.slice(0, 10)}) ---\n${f.preview}`)
         .join("\n\n");
+      const refusalText = refusedRepairs.length
+        ? `\n\nYOUR PREVIOUS REPAIR WAS REFUSED:\n${refusedRepairs.join("\n")}`
+        : "";
       const chain = [config.builder.primary, ...config.builder.fallbacks];
       let repairReply = "";
       let usedLabel = "";
@@ -2447,8 +2492,8 @@ export class TeamOrchestrator {
           const out = await callSingleTarget({
             target,
             system:
-              "You are the Builder in Relay performing a bounded repair after a REAL failing test run. Return the corrected file(s) inside fenced blocks labeled `path=<relative-path>` (e.g. ```js path=calc.mjs). Minimal fix only.",
-            user: `Goal: ${request.goal}\n\nREAL TEST FAILURE (${latestTest.commandLabel}, exit ${latestTest.exitCode ?? "timeout"}):\nSTDOUT:\n${latestTest.stdout.slice(0, 2500)}\nSTDERR:\n${latestTest.stderr.slice(0, 2500)}\n\nCURRENT WORKSPACE:\n${contextText}`,
+              "You are the Builder in Relay performing a bounded repair after a REAL failing test run. Return the corrected file(s) inside fenced blocks labeled `path=<relative-path>` (e.g. ```js path=calc.mjs). Minimal fix only. Change only the files listed as approved. In a test file you may only correct imports; never change its assertions, and never add a second copy of a module to satisfy a wrong import path.",
+            user: `Goal: ${request.goal}\nApproved files: ${firstApply.filesWritten.join(", ")}${refusalText}\n\nREAL TEST FAILURE (${latestTest.commandLabel}, exit ${latestTest.exitCode ?? "timeout"}):\nSTDOUT:\n${latestTest.stdout.slice(0, 2500)}\nSTDERR:\n${latestTest.stderr.slice(0, 2500)}\n\nCURRENT WORKSPACE:\n${contextText}`,
             timeoutMs,
             signal: controller.signal,
             fetchFn: this.fetchFn,
@@ -2561,7 +2606,7 @@ export class TeamOrchestrator {
                 targetRoot: cleanRoot,
                 historyProjectRoot,
                 worktreeId: resolvedWorktreeId,
-                mainTouched: false,
+                mainTouched: !boundWt && appliedFiles.length > 0,
                 repairRounds: r,
                 appliedFiles: Array.from(new Set(appliedFiles)),
                 rollbackSnapshots,
@@ -2586,7 +2631,7 @@ export class TeamOrchestrator {
               targetRoot: cleanRoot,
               historyProjectRoot,
               worktreeId: resolvedWorktreeId,
-              mainTouched: false,
+              mainTouched: !boundWt && appliedFiles.length > 0,
               repairRounds: r,
               appliedFiles: Array.from(new Set(appliedFiles)),
               rollbackSnapshots,
@@ -2615,7 +2660,7 @@ export class TeamOrchestrator {
             targetRoot: cleanRoot,
             historyProjectRoot,
             worktreeId: resolvedWorktreeId,
-            mainTouched: false,
+            mainTouched: !boundWt && appliedFiles.length > 0,
             repairRounds: r,
             appliedFiles: Array.from(new Set(appliedFiles)),
             rollbackSnapshots,
@@ -2640,13 +2685,21 @@ export class TeamOrchestrator {
         continue;
       }
 
-      const applied = applyApprovedPatch(cleanRoot, extracted.edits, { humanApproved: true });
+      // The user approved specific files, not whatever a model returns next.
+      const screened = screenRepairEdits(cleanRoot, extracted.edits, firstApply.filesWritten);
+      refusedRepairs = screened.refused.map((x) => `${x.relPath}: ${x.reason}`);
+      for (const refusal of refusedRepairs) repairNotes.push(`Repair R${r} (${usedLabel}) refused ${refusal}`);
+      if (screened.accepted.length === 0) continue;
+
+      const applied = applyApprovedPatch(cleanRoot, screened.accepted, { humanApproved: true });
       if (applied.status !== "applied") {
         repairNotes.push(`Repair R${r} apply stopped: ${applied.message}`);
         break;
       }
       appliedFiles.push(...applied.filesWritten);
-      if (applied.rollbackSnapshot) rollbackSnapshots.push(applied.rollbackSnapshot);
+      if (applied.rollbackSnapshot && rollbackSnapshots[0]) {
+        rollbackSnapshots[0] = mergeRollbackSnapshots(rollbackSnapshots[0], applied.rollbackSnapshot);
+      }
       repairNotes.push(`Repair R${r} (${usedLabel}) updated ${applied.filesWritten.join(", ")}.`);
 
       latestTest = await runApprovedProjectTest(cleanRoot, {
@@ -2684,7 +2737,7 @@ export class TeamOrchestrator {
           targetRoot: cleanRoot,
           historyProjectRoot,
           worktreeId: resolvedWorktreeId,
-          mainTouched: false,
+          mainTouched: !boundWt && appliedFiles.length > 0,
           repairRounds: r,
           appliedFiles: Array.from(new Set(appliedFiles)),
           rollbackSnapshots,
@@ -2711,7 +2764,7 @@ export class TeamOrchestrator {
       targetRoot: cleanRoot,
       historyProjectRoot,
       worktreeId: resolvedWorktreeId,
-      mainTouched: false,
+      mainTouched: !boundWt && appliedFiles.length > 0,
       repairRounds: maxRepairRounds,
       appliedFiles: Array.from(new Set(appliedFiles)),
       rollbackSnapshots,
@@ -2775,13 +2828,11 @@ export class TeamOrchestrator {
       let costTier: EmployeeCandidate["costTier"] = "free_tier_unverified";
       let autonomous = true;
       let cooldownUntilMs: number | null = null;
-      let capabilityScore = 70;
       let reason = "";
 
       if (t.provider === "ollama") {
         health = await this.probeOllamaCandidateHealth(t.modelId);
         costTier = "zero_cost";
-        capabilityScore = 74;
         reason = health === "ready" ? "Verified reachable on loopback." : "Ollama loopback unreachable or model missing.";
       } else if (t.provider === "opencode") {
         const st = ocRt?.state ?? "unverified";
@@ -2795,24 +2846,19 @@ export class TeamOrchestrator {
                 : "unverified";
         cooldownUntilMs = ocRt?.cooldownUntilMs ?? null;
         costTier = ocRt?.pricingVerified ? "zero_cost" : "free_tier_unverified";
-        capabilityScore = 78;
         reason = ocRt?.lastError ?? `OpenCode runtime state: ${st}.`;
       } else if (t.provider === "groq") {
         health = loadScopedApiKey("GROQ_API_KEY", this.loaderOptions) ? "degraded" : "offline";
-        capabilityScore = 82;
         reason = health === "degraded" ? "Backend key present (free-tier unverified)." : "GROQ_API_KEY not configured.";
       } else if (t.provider === "gemini") {
         health = loadScopedApiKey("GEMINI_API_KEY", this.loaderOptions) ? "degraded" : "offline";
-        capabilityScore = 80;
         reason = health === "degraded" ? "Backend key present (free-tier unverified)." : "GEMINI_API_KEY not configured.";
       } else if (t.provider === "custom-openai") {
         health = config.customEndpoint?.baseUrl ? "degraded" : "offline";
-        capabilityScore = 88;
         costTier = "zero_cost";
         reason = health === "degraded" ? "Custom endpoint configured." : "Custom endpoint not configured.";
       } else if (t.provider === "codex" || t.provider === "claude-code") {
         const authorized = Boolean(options.authorizedProviders?.includes(t.provider));
-        capabilityScore = t.provider === "codex" ? 85 : 86;
         if (!authorized) {
           health = "blocked";
           costTier = "paid";
@@ -2843,6 +2889,10 @@ export class TeamOrchestrator {
           }
         }
       }
+
+      // Judge by recorded results, not by brand. With no record every employee starts equal.
+      const judged = store.listEmployeeOutcomes(id).filter((o) => o.passed || o.failureKind === "verification");
+      const capabilityScore = Math.round(((judged.filter((o) => o.passed).length + 1) / (judged.length + 2)) * 100);
 
       const fits = roleFits.get(id);
       candidates.push({

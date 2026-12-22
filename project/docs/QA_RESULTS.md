@@ -893,3 +893,116 @@ Script: [prove-relay-critical-1000.mjs](file:///C:/Users/ryan1/.gemini/antigravi
 ### Remaining Manual / Pending
 - Native Tauri GUI click-through (switching projects A→B→A in the live window, selecting approved scripts from the dropdown, clicking terminal check / parallel run / approve diff) remains **manual pending** (no focus stealing).
 - Note: `runApprovedProjectTest` (`workspace.ts`) retains backward compatibility for direct test callers (`workspaceMcp.test.ts` uses `hang.mjs` for timeout testing); arbitrary/non-test script refusal is enforced by `detectApprovedTestRunners` and `buildApprovedTestPayload` across all desktop RPC paths.
+
+---
+
+## RELAY-FOLDER-1019 — Direct Absolute Path Inputs, Stuck-Picker Guard & Fresh Empty Project Test Approval (`2026-12-22 10:23 IST`)
+
+### Problem
+- Desktop smoke test blocked at **Choose parent & create**: Windows ownerless `FolderBrowserDialog` lost focus behind Relay while the app remained interactive.
+
+### Changes Made (frontend + shared pure helpers only; Rust dev server untouched)
+- **`apps/orchestrator/projectGuard.ts`** (re-exported via **`apps/desktop/src/projectGuard.ts`**):
+  - Added `stripMatchingQuotes`, `validateAbsoluteFolderPath` (accepts Windows drive, quoted "Copy as path", UNC, extended-length `\\?\`, and POSIX absolute paths; rejects empty, relative, control chars, and invalid `< > : " | ? *` chars).
+  - Added `validateProjectFolderName` (trims outer whitespace, rejects empty, `.`, `..`, separators, invalid Windows chars, and trailing `.`).
+  - Added `FolderPickerGuard` (single in-flight picker lock, monotonic sequence + project-generation stale rejection, `invalidatePending()` so manual Open/Create invalidates any stuck behind-window dialog).
+- **`apps/desktop/src/App.tsx`** (Vite HMR-ready without restarting Rust):
+  - **Open project**: direct absolute path `<input aria-label="Open project absolute path">` + distinct **Open** button + **Browse…** button, Enter-to-open, inline error line (`openProjectError`), and `openProjectBusy` state.
+  - **New project modal**: direct parent `<input aria-label="New project parent absolute path">` + **Browse parent…** button (populates input only; never auto-creates), project name `<input>`, distinct **Create project** button, inline error line (`newProjectError`), and `createProjectBusy` state.
+  - **Stuck-picker isolation**: `Browse…` / `Browse parent…` disable only when `pickerBusy !== null` and display an inline hint. Manual path inputs and **Open** / **Create project** buttons remain interactive even if a native dialog is stuck behind Relay, and both call `pickerGuardRef.current.invalidatePending()` so late dialog resolves cannot overwrite state.
+  - `handleCreateProject` validates `startGen = projectGuardRef.current.getGeneration()` before committing `beginProject(...)`, so failed creates leave the active project intact and stale creates cannot clobber a newer switch.
+
+### Verification Evidence
+- **`pnpm build`**: **PASS (`2/2`, `5.129s`, desktop `693ms`)**; direct **`pnpm --filter @relay/desktop build`**: **PASS**.
+- **Source Vitest (`--exclude "dist/**" --maxWorkers=1`)**:
+  - Full run (`task-2290`): `20/22` files (`117/119` tests) passed immediately.
+  - Two failures investigated and resolved/verified:
+    1. **`relayFolder1019.test.ts:88`**: expectation `validateProjectFolderName("trailing ").ok === false` conflicted with intentional `.trim()` UX; updated test to verify `"  Relay Demo App  "` trims cleanly to `"Relay Demo App"` while `"trailing."` is rejected → rerun **PASS (`5/5`, `544ms`)**.
+    2. **`relayMcpConcurrent.test.ts:192`**: transient SQLite/concurrent-child failure in full suite (`revSub.result` undefined) → immediate rerun **PASS (`1/1`, `2766ms`)**, unrelated to `RELAY-FOLDER-1019`.
+  - **Fresh empty project approval proof** (in `relayFolder1019.test.ts`): created empty project via `projects.create` (`initGit: false`) → confirmed `buildApprovedTestPayload([], "node-test", "")` and `buildApprovedTestPayload(emptyRunners, "node-test", "")` both return `{ ok: true, commandId: "node-test" }` → stale `node-script` reconciles to `node-test` → `applyApprovedPatch` writes `calc.mjs` + `calc.test.mjs` → `runApprovedProjectTest("node-test")` returns `passed: true, exitCode: 0` → `detectApprovedTestRunners` subsequently exposes `calc.test.mjs`.
+- **Rust dev server**: untouched / not restarted (no `.rs` changes).
+- **Constraints honored**: `opencode.test.ts`, `main.tsx`, `vite.config.ts`, root `README.md`, and `project/.env` untouched; no external calls, installs, config changes, focus stealing, or commits.
+
+### Remaining Manual / Pending
+- User retest in running Tauri/Vite window: paste an absolute path in **Open project** / **New project parent**, click **Open** or **Create project**, and confirm smooth flow without touching the OS folder dialog.
+- Native owner-window fix for Windows `FolderBrowserDialog` (passing Tauri HWND parent in Rust) can be done separately when you're ready to restart the Rust dev server.
+
+
+---
+
+## Orchestration, isolation and recovery pass — `RELAY-AUDIT-1222` (2026-12-22)
+
+### Who owns what
+| Concern | Owner |
+|---|---|
+| Final run state, checkpoints, evidence | `store.ts` (SQLite, shared by the desktop worker and MCP processes) |
+| What changed in a worktree, candidate identity, merge to main | `worktrees.ts` |
+| Preview, approved write, rollback, deciding that tests ran | `workspace.ts` |
+| Which automatic repair edits are allowed | `repairPolicy.ts` (new) |
+| Sequential run and repair / two-worker run and replacement | `teamEngine.ts` / `parallelRunner.ts` |
+
+### Defects reproduced by a failing test, then fixed
+1. **Untracked user files could be overwritten by a merge** when they sat in an untracked folder.
+2. **Parallel work in a new folder crashed or was missed.** Names with spaces or accents, renames, and agent commits were also misread; deletions were reported but not applied; binary files were corrupted.
+3. **Merge trusted the caller.** It now requires the recorded run, repository, base commit, file list and tested content hash, and merges once.
+4. **Automatic repair could fake success** with a duplicate module, weakened or skipped assertions, or edits to unapproved files. In tests it may now only correct imports.
+5. **Zero-test runs passed.** `node --test` counts an empty file as one pass. Empty and all-skipped runs now fail.
+6. **Rollback erased later user edits.** Those files are now skipped and named. One rollback covers all repair rounds.
+7. **Edits to files outside the context scan limits were always "stale"** in large checkouts.
+8. **A failed parallel worker was never replaced.** It now moves to the next eligible route in a fresh worktree, each route once, never when pinned.
+9. **`database is locked` between processes** (cause of the intermittent MCP failure): no busy timeout, racing WAL switch and migrations. Three processes opening a new database: 26/36 failed before, 0/36 after.
+10. **`stage4cExternalCli.test.ts` timed out** because it assumed Claude Code is not installed. It now hides PATH, so it cannot spawn the real CLI.
+11. **Desktop approval card:** submitted proposals cannot be approved again, the reviewer verdict is beside the diff, repair notes and refusals are shown, and rollback reports skipped files.
+
+### Verification
+- Orchestrator suite, three concurrent `--shard` runs with `--maxWorkers=1` each: **142/142 tests, 25/25 files**.
+- `pnpm build` 2/2. `cargo test --features tauri/custom-protocol` 11 passed; ignored live ConPTY test run separately, 1 passed.
+- `cargo build` not run: `relay.exe` was in use by the running dev app. No Rust files changed.
+- Live, `ollama/qwen3.5:4b` for every role, no fallback, disposable projects:
+  - `live-1` (new project with a space in its name): no files before approval, broken test import corrected in one repair, passed.
+  - `live-2` (same project, inverse conversion): passed; independent inputs 37, -273.15, 98.6 and 0 correct.
+  - `par-live`: two workers, 1740 ms overlap, baseline exit 1, combined tests passed, merged after a worker restart, second merge refused, untracked user file kept.
+
+### Outstanding
+- The visual redesign in `CLAUDE_DESKTOP_AUDIT.md` (start screen, worker lanes, event inspector, completion view) has not been started.
+- Nothing was clicked in the native window. Needs a person: open/create project, approve, rollback, merge.
+- The model placed `live-1` files in `src/` although the goal named `temp.mjs`; the diff shows the path before approval.
+- Folder dialog owner window, Claude Desktop pairing, and live Codex/Claude CLI authorization remain unverified.
+
+---
+
+## Goal-only project team, Kaggle Qwen3-32B and offline planning — `RELAY-TEAM-1222` (2026-12-22)
+
+How it works: `PROJECT_TEAM.md`. Contract for the UI: `FRONTEND_CONTRACT.md`. Notebook: `tools/kaggle/README.md`.
+
+### Status by feature
+| Feature | Status |
+|---|---|
+| Plan, contract and tasks from one sentence | VERIFIED LIVE (local 4B; 32B through import) |
+| Parallel workers in separate worktrees | VERIFIED LIVE (run 9: 2 workers, 93 s overlap) |
+| Tests, launch check, repair, merge approval | VERIFIED LIVE (run 9) |
+| Qwen3-32B answering inside Kaggle | VERIFIED LIVE |
+| Compiled server restored from the dataset | VERIFIED LIVE |
+| 32B plan checked by Relay's real rules | VERIFIED LIVE (file import, not a live connection) |
+| Live connection to a cloud Brain | BLOCKED: no permitted address for the notebook |
+| Brain failover, replacement, pause, restart, contract change | VERIFIED AUTOMATED (scripted models) |
+| Work shared between different providers | IMPLEMENTED BUT UNVERIFIED: not authorised |
+| Clicks in the native window | IMPLEMENTED BUT UNVERIFIED: checked in Edge with a scripted model |
+
+### Kaggle benchmark (GPU T4 x2, 16384 context, plan format `94c5fa272b81e0d9`)
+All 7 answers were well formed on the first try, at about 10.6 tokens per second. Relay accepted 5.
+
+| Case | Time | Relay |
+|---|---|---|
+| Simple library | 37.0 s | valid |
+| Change to an existing project | 42.5 s | refused: 2 tasks, limit 1 |
+| Two independent modules | 49.1 s | refused: 2 tasks, limit 1 |
+| Full-stack task manager | 82.7 s | valid |
+| Frontend and backend contract | 91.3 s | valid |
+| Dependencies and parallel work | 97.2 s | valid |
+| Recovery after a worker's code fails | 7.9 s | valid |
+
+The limit is probably too strict for "Two independent modules": the size step counts parts of an app, not modules.
+
+### Full-stack task app from one sentence (run 9, local 4B only)
+Planned, built, tested, repaired and merged in 374 s without help. Checked separately: add, edit, delete, validation, distinct ids and data after a restart work. **Marking a task done does not work**; the plan left it out. Relay's reviewer said so, but its verdict does not block a merge. Plans are now checked against "mark ... done" in the goal; the app has not been rebuilt since.

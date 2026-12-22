@@ -1,0 +1,342 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { z } from "zod";
+import { Brain, MAX_ANSWER_SECONDS, routeId, type ModelCall, type ModelRoute } from "./brain.js";
+import { EmployeeRegistry, type HealthProbe } from "./employees.js";
+import type { ExternalCliRunner } from "./externalCliRunner.js";
+import { classifyFailure } from "./failures.js";
+import { DEFAULT_OLLAMA_BASE_URL, PREFERRED_OLLAMA_MODEL, probeOllama, type FetchLike } from "./ollama.js";
+import type { OpenCodeRunner } from "./opencode.js";
+import { ProjectRunner } from "./projectRun.js";
+import type { RelayStore, TeamBusMessage } from "./store.js";
+import {
+  CustomOpenAiConfigSchema, callSingleTarget, TeamProviderIdSchema, validateCustomEndpointUrl,
+  type TeamConfig, type TeamOrchestrator,
+} from "./teamEngine.js";
+import { loadScopedApiKey, type ScopedKeyLoaderOptions } from "./envLoader.js";
+import { runApprovedProjectTest } from "./workspace.js";
+
+/**
+ * Connects the project runner, employee registry and Brain to Relay's worker process.
+ * Long work runs in the background: every call here returns promptly and progress arrives as events.
+ */
+
+const RouteSchema = z.strictObject({ provider: TeamProviderIdSchema, modelId: z.string().min(1).max(160) });
+const BrainRouteSchema = RouteSchema.extend({ timeoutSeconds: z.number().int().min(10).max(MAX_ANSWER_SECONDS).optional() });
+const BrainSettingsSchema = z.strictObject({
+  routes: z.array(BrainRouteSchema).max(4),
+  customEndpoint: CustomOpenAiConfigSchema.nullable(),
+});
+type BrainSettings = z.infer<typeof BrainSettingsSchema>;
+
+const LOCAL_BRAIN: z.infer<typeof RouteSchema> = { provider: "ollama", modelId: PREFERRED_OLLAMA_MODEL };
+const OLLAMA_CONTEXT = 12_288;
+
+export interface ProjectServicesOptions {
+  store: RelayStore;
+  orchestrator: TeamOrchestrator;
+  opencodeRunner: OpenCodeRunner;
+  externalCliRunner: ExternalCliRunner;
+  fetchFn?: FetchLike;
+  ollamaBaseUrl?: string;
+  loaderOptions?: ScopedKeyLoaderOptions;
+  onEvent: (msg: TeamBusMessage) => void;
+}
+
+/** Two tiny coding tasks with tests the model never sees. */
+const BENCHMARKS = [
+  {
+    id: "bench-slugify",
+    prompt: "Write slug.mjs exporting slugify(text): lowercase, trim, replace every run of characters other than a-z and 0-9 with one hyphen, no leading or trailing hyphen.",
+    file: "slug.mjs",
+    test: `import test from "node:test";import assert from "node:assert/strict";import {slugify} from "./slug.mjs";
+test("slug",()=>{assert.equal(slugify("  Hello, World! "),"hello-world");assert.equal(slugify("--A__b--"),"a-b");assert.equal(slugify("!!!"),"");});`,
+  },
+  {
+    id: "bench-ranges",
+    prompt: "Write ranges.mjs exporting mergeRanges(ranges): ranges is an array of [start, end] integers in any order; return a new sorted array with overlapping or touching ranges merged. Do not modify the input.",
+    file: "ranges.mjs",
+    test: `import test from "node:test";import assert from "node:assert/strict";import {mergeRanges} from "./ranges.mjs";
+test("ranges",()=>{const a=[[5,7],[1,3],[3,4]];assert.deepEqual(mergeRanges(a),[[1,4],[5,7]]);assert.deepEqual(a,[[5,7],[1,3],[3,4]]);assert.deepEqual(mergeRanges([]),[]);assert.deepEqual(mergeRanges([[1,10],[2,3]]),[[1,10]]);});`,
+  },
+];
+
+export function createProjectServices(o: ProjectServicesOptions) {
+  const fetchFn: FetchLike = o.fetchFn ?? ((input, init) => fetch(input, init));
+  const ollamaBaseUrl = o.ollamaBaseUrl ?? DEFAULT_OLLAMA_BASE_URL;
+
+  const brainSettings = (): BrainSettings => {
+    const saved = BrainSettingsSchema.safeParse(o.store.getSetting("brain"));
+    return saved.success ? saved.data : { routes: [LOCAL_BRAIN], customEndpoint: null };
+  };
+  /** The user's choices, then the local model as the last resort. */
+  const brainRoutes = (): ModelRoute[] => {
+    const { routes } = brainSettings();
+    return routes.some((r) => routeId(r) === routeId(LOCAL_BRAIN)) ? routes : [...routes, LOCAL_BRAIN];
+  };
+
+  const paidAllowed = () => {
+    const allow = registry.settings().allowPaid;
+    return registry.profiles().filter((p) => allow && p.enabled && p.cost === "paid").map((p) => p.provider)
+      .filter((p): p is "codex" | "claude-code" => p === "codex" || p === "claude-code");
+  };
+
+  const call: ModelCall = (req) =>
+    callSingleTarget({
+      target: RouteSchema.parse({ provider: req.route.provider, modelId: req.route.modelId }),
+      system: req.system,
+      user: req.user,
+      timeoutMs: req.timeoutMs,
+      signal: req.signal,
+      fetchFn,
+      ollamaBaseUrl,
+      opencodeRunner: o.opencodeRunner,
+      externalCliRunner: o.externalCliRunner,
+      store: o.store,
+      loaderOptions: o.loaderOptions,
+      customEndpoint: brainSettings().customEndpoint,
+      maxOutputTokens: req.maxOutputTokens,
+      temperature: req.temperature,
+      contextTokens: OLLAMA_CONTEXT,
+      jsonSchema: req.jsonSchema,
+      authorizedProviders: paidAllowed(),
+      ...(req.workspace ? { ...req.workspace, role: "builder" as const } : {}),
+    });
+
+  const probe: HealthProbe = async (employees) => {
+    const targets = employees.flatMap((e) => {
+      const r = RouteSchema.safeParse({ provider: e.provider, modelId: e.modelId });
+      return r.success ? [r.data] : [];
+    });
+    if (targets.length === 0) return new Map();
+    const role = { primary: targets[0]!, fallbacks: targets.slice(1) };
+    const config: TeamConfig = { manager: role, builder: role, reviewer: role, maxRounds: 1, customEndpoint: brainSettings().customEndpoint };
+    const pool = await o.orchestrator.buildCandidatePool(o.store, config, { authorizedProviders: paidAllowed() });
+    return new Map(
+      pool.map((c) => [
+        c.id,
+        {
+          installed: c.health !== "offline",
+          // A present key or CLI is not proof of a working login.
+          authenticated: c.provider === "ollama" ? true : null,
+          reachable: c.health === "offline" || c.health === "blocked" ? false : c.provider === "ollama" ? c.health === "ready" : null,
+          cooldownUntilMs: c.cooldownUntilMs ?? null,
+          detail: c.reason ?? "",
+        },
+      ]),
+    );
+  };
+
+  const registry = new EmployeeRegistry(o.store, probe);
+  const runner = new ProjectRunner({
+    store: o.store, registry, supervisor: o.orchestrator.getSupervisor(), call, brainRoutes, onEvent: o.onEvent,
+  });
+
+  const listCustomModels = async (): Promise<string[]> => {
+    const endpoint = brainSettings().customEndpoint;
+    if (!endpoint) return [];
+    const base = validateCustomEndpointUrl(endpoint.baseUrl);
+    const key = loadScopedApiKey("CUSTOM_OPENAI_API_KEY", o.loaderOptions);
+    const res = await fetchFn(`${base.origin}${base.pathname.replace(/\/chat\/completions$|\/+$/, "")}/models`, {
+      headers: key ? { authorization: `Bearer ${key}` } : {}, signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) throw new Error(`The endpoint answered HTTP ${res.status} for its model list.`);
+    const data = (await res.json()) as { data?: { id?: unknown }[] };
+    return (data.data ?? []).flatMap((m) => (typeof m.id === "string" ? [m.id] : [])).slice(0, 50);
+  };
+
+  /** Asks each Brain's server which models it has. Sends no prompt, so it costs nothing and proves nothing about answers. */
+  const brainHealth = () =>
+    Promise.all(brainRoutes().map(async (route, i) => {
+      const t0 = Date.now();
+      const result = (state: "ready" | "model_missing" | "not_authorized" | "unreachable" | "unknown", detail: string, models: string[] = []) =>
+        ({ id: routeId(route), role: i === 0 ? "primary" : "backup", state, detail, models, latencyMs: Date.now() - t0, timeoutSeconds: route.timeoutSeconds ?? MAX_ANSWER_SECONDS });
+      try {
+        let models: string[];
+        if (route.provider === "ollama") {
+          const seen = await probeOllama({ baseUrl: ollamaBaseUrl, fetchFn });
+          if (!seen.reachable) return result("unreachable", seen.reason);
+          models = seen.models.map((m) => m.name);
+        } else if (route.provider === "custom-openai") {
+          models = await listCustomModels();
+        } else {
+          return result("unknown", "This provider is only checked when it is used.");
+        }
+        return models.includes(route.modelId)
+          ? result("ready", "The server answers and has this model.", models)
+          : result("model_missing", `The server answers but does not list ${route.modelId}.`, models);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        return /HTTP 40[13]/.test(detail) ? result("not_authorized", "The server refused the key. Set CUSTOM_OPENAI_API_KEY.") : result("unreachable", detail);
+      }
+    }));
+
+  /** Reports each level separately: reachable, answering, and able to produce structured output. */
+  const testBrain = async (route: ModelRoute) => {
+    const result = { route: routeId(route), model: null as string | null, reachable: false, answers: false, structuredOutput: false, latencyMs: null as number | null, detail: "" };
+    const t0 = Date.now();
+    const probeBrain = new Brain([route], async (r) => {
+      const reply = await call(r);
+      result.reachable = true;
+      result.answers = true;
+      result.model = reply.model ?? null;
+      return reply;
+    });
+    const shape = z.object({ ready: z.boolean(), sum: z.number() });
+    const reply = await probeBrain.ask({
+      system: "Answer with one JSON object.", user: 'Return {"ready": true, "sum": <17 + 25>}.', schema: shape,
+      signal: new AbortController().signal, maxOutputTokens: 200, tries: 1,
+      check: (v) => (shape.safeParse(v).data?.sum === 42 ? { value: true } : { problems: ["The answer was wrong."] }),
+    });
+    result.structuredOutput = reply.ok;
+    result.latencyMs = Date.now() - t0;
+    if (!reply.ok) {
+      result.detail = reply.reason;
+      // An HTTP error still proves something is listening there.
+      if (/HTTP \d{3}/.test(reply.reason)) result.reachable = true;
+    }
+    return result;
+  };
+
+  const benchmark = async (employeeId: string, authorized: boolean) => {
+    const e = (await registry.list()).find((x) => x.id === employeeId);
+    if (!e) throw new Error("That employee was not found.");
+    if (e.cost !== "local" && !authorized) throw new Error(`${e.label} runs outside this computer and may use quota or money. Confirm the benchmark first.`);
+    if (!["available", "unverified"].includes(e.state)) throw new Error(`${e.label} cannot be benchmarked: ${e.detail}`);
+    const results = [];
+    for (const b of BENCHMARKS) {
+      const dir = mkdtempSync(path.join(os.tmpdir(), "relay-bench-"));
+      const t0 = Date.now();
+      let passed = false;
+      let detail = "";
+      let kind: string | null = null;
+      registry.begin(e.id, b.id);
+      try {
+        const { text } = await call({
+          route: e, system: "You are a careful JavaScript developer. Reply with only the requested file in one fenced block.",
+          user: `${b.prompt}\nLabel the block exactly: \`\`\`js path=${b.file}`, signal: new AbortController().signal, timeoutMs: 120_000, maxOutputTokens: 1_500,
+          workspace: { runId: "benchmark", taskId: b.id, projectRoot: dir, worktreeId: "", worktreePath: dir },
+        });
+        const code = /```[^\n]*\n([\s\S]*?)```/.exec(text)?.[1];
+        if (!code) throw new Error("The reply contained no file.");
+        writeFileSync(path.join(dir, b.file), code);
+        writeFileSync(path.join(dir, "hidden.test.mjs"), b.test);
+        const t = await runApprovedProjectTest(dir, { commandId: "node-test", timeoutMs: 15_000 });
+        passed = t.passed;
+        if (!passed) {
+          kind = "verification";
+          detail = "The hidden tests failed.";
+        }
+      } catch (err) {
+        detail = err instanceof Error ? err.message : String(err);
+        kind = classifyFailure(detail);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+      registry.finish({
+        employeeId: e.id, runId: "benchmark", taskId: b.id, role: "general", language: "javascript", passed,
+        failureKind: kind, repairs: 0, latencyMs: Date.now() - t0, source: "benchmark", detail,
+      });
+      results.push({ id: b.id, passed, latencyMs: Date.now() - t0, detail });
+    }
+    return { employeeId, results };
+  };
+
+  const str = z.string().min(1);
+  const run = z.object({ runId: str });
+  const methods: Record<string, (p: unknown) => unknown> = {
+    "project.start": (p) => runner.start(z.object({ goal: str, projectRoot: str, planning: z.enum(["live", "offline"]).optional(), commandId: z.enum(["node-test", "vitest", "node-script"]).optional(), scriptRelPath: str.optional() })
+      .transform(({ commandId, scriptRelPath, ...rest }) => ({ ...rest, testCommand: commandId, testScript: scriptRelPath })).parse(p)),
+    "project.get": (p) => {
+      const q = run.extend({ afterSeq: z.number().int().optional() }).parse(p);
+      return { run: runner.get(q.runId), messages: runner.messages(q.runId, q.afterSeq), brain: runner.getBrain().status() };
+    },
+    "project.list": (p) => ({ runs: runner.list(z.object({ projectRoot: str }).parse(p).projectRoot) }),
+    "project.approve": (p) => {
+      const q = run.extend({ plan: z.unknown().optional() }).parse(p);
+      return runner.approve(q.runId, q.plan);
+    },
+    "project.planRequest": (p) => runner.planRequest(run.parse(p).runId),
+    "project.importPlan": (p) => {
+      const q = run.extend({ report: z.unknown() }).parse(p);
+      return runner.importPlan(q.runId, q.report);
+    },
+    "project.pause": (p) => runner.pause(run.parse(p).runId),
+    "project.cancel": (p) => runner.cancel(run.parse(p).runId),
+    "project.resume": (p) => {
+      const q = run.extend({ requirement: z.string().max(2_000).optional() }).parse(p);
+      return runner.resume(q.runId, q.requirement);
+    },
+    "project.answer": (p) => {
+      const q = run.extend({ questionId: str, answer: str }).parse(p);
+      return runner.answer(q.runId, q.questionId, q.answer);
+    },
+    "project.changeContract": (p) => {
+      const q = run.extend({ contractId: str, items: z.unknown(), reason: z.string().max(600).default("") }).parse(p);
+      return runner.changeContract(q.runId, q.contractId, q.items, q.reason);
+    },
+    "project.diff": (p) => ({ diff: runner.diff(run.parse(p).runId) }),
+    "project.merge": (p) => {
+      const q = run.extend({ humanApproved: z.literal(true) }).parse(p);
+      return runner.merge(q.runId);
+    },
+    "employees.list": async () => ({ employees: await registry.list(), settings: registry.settings() }),
+    "employees.save": (p) => registry.save(z.object({ employee: z.unknown() }).parse(p).employee),
+    "employees.remove": (p) => ({ removed: registry.remove(z.object({ id: str }).parse(p).id) }),
+    "employees.settings": (p) =>
+      registry.saveSettings(
+        z.strictObject({
+          allowPaid: z.boolean().optional(), maxWorkers: z.number().optional(), maxReplacements: z.number().optional(),
+          roles: z.array(z.strictObject({ id: z.string().regex(/^[a-z][a-z0-9-]{1,27}$/), label: str.max(60), brief: str.max(200) })).min(1).max(20)
+            .refine((r) => r.some((x) => x.id === "general"), "The General Developer role is required.").optional(),
+        }).parse(p),
+      ),
+    "employees.discover": async () => {
+      const found: (ModelRoute & { local: boolean })[] = [];
+      const notes: string[] = [];
+      const ollama = await probeOllama({ baseUrl: ollamaBaseUrl, fetchFn });
+      if (ollama.reachable) found.push(...ollama.models.map((m) => ({ provider: "ollama", modelId: m.name, local: true })));
+      else notes.push(ollama.reason);
+      // Lists models only; it sends no prompt. Paid OpenCode models are never offered.
+      const oc = (await o.opencodeRunner.probeProviders()).providers.find((p) => p.id === "opencode");
+      if (oc?.models.length) found.push(...oc.models.map((m) => ({ provider: "opencode", modelId: m.id, local: false })));
+      else notes.push("OpenCode reported no free models.");
+      try {
+        found.push(...(await listCustomModels()).map((modelId) => ({ provider: "custom-openai", modelId, local: false })));
+      } catch (err) {
+        notes.push(err instanceof Error ? err.message : String(err));
+      }
+      return { added: registry.addDiscovered(found), notes };
+    },
+    "employees.benchmark": (p) => {
+      const q = z.object({ id: str, authorized: z.boolean().default(false) }).parse(p);
+      return benchmark(q.id, q.authorized);
+    },
+    "brain.get": () => ({ settings: brainSettings(), routes: brainRoutes().map(routeId), status: runner.getBrain().status() }),
+    "brain.save": (p) => {
+      const next = BrainSettingsSchema.parse(p);
+      if (next.customEndpoint) validateCustomEndpointUrl(next.customEndpoint.baseUrl);
+      if (next.routes.some((r) => r.provider === "custom-openai") && !next.customEndpoint) throw new Error("Enter the endpoint address for the custom Brain.");
+      if (next.routes.some((r) => r.provider === "codex" || r.provider === "claude-code")) throw new Error("CLI employees cannot be the Brain.");
+      o.store.setSetting("brain", next);
+      return { settings: next, routes: brainRoutes().map(routeId) };
+    },
+    "brain.test": (p) => testBrain(BrainRouteSchema.parse(p)),
+    "brain.health": async () => ({ routes: await brainHealth(), status: runner.getBrain().status() }),
+  };
+
+  return {
+    runner,
+    registry,
+    handles: (method: string) => Object.hasOwn(methods, method),
+    handle: async (method: string, params: unknown): Promise<unknown> => {
+      try {
+        return await methods[method]!(params ?? {});
+      } catch (err) {
+        if (err instanceof z.ZodError) throw new Error(err.issues.map((i) => `${i.path.join(".") || "request"}: ${i.message}`).join(" "));
+        throw err;
+      }
+    },
+  };
+}

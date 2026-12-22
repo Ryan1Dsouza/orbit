@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import type { ScopedKeyLoaderOptions } from "./envLoader.js";
 import type { ExternalCliRunner } from "./externalCliRunner.js";
@@ -18,7 +18,7 @@ import {
 } from "./projectMemory.js";
 import { redactSecrets } from "./redact.js";
 import { SessionSupervisor } from "./sessions.js";
-import { hashRevision, type RelayStore } from "./store.js";
+import { hashRevision, type RelayStore, type StoredWorkflow } from "./store.js";
 import {
   buildDefaultTeamConfig,
   callSingleTarget,
@@ -33,6 +33,7 @@ import {
   createIsolatedWorktree,
   detectWorktreeConflicts,
   getWorktreeDiff,
+  hashCandidate,
   inspectGitRepo,
   type ApplyWorktreeResult,
   type ConflictReport,
@@ -201,30 +202,6 @@ export interface ParallelRunnerOptions {
   onTeamEvent?: (event: TeamEvent) => void;
 }
 
-function defaultTwoWorkerSubtasks(goal: string, knownIds: string[]): ParallelSubtaskInput[] {
-  const allowed = knownIds.slice(0, 6);
-  return [
-    {
-      id: "worker-a",
-      title: `Worker A — implement first independent part of: ${goal.slice(0, 80)}`,
-      role: "builder",
-      dependsOn: [],
-      allowedCandidateIds: allowed,
-      acceptanceCheck: "Valid path-labeled edit(s) in isolated worktree A",
-      requiresWriter: true,
-    },
-    {
-      id: "worker-b",
-      title: `Worker B — implement second independent part of: ${goal.slice(0, 80)}`,
-      role: "builder",
-      dependsOn: [],
-      allowedCandidateIds: allowed,
-      acceptanceCheck: "Valid path-labeled edit(s) in isolated worktree B",
-      requiresWriter: true,
-    },
-  ];
-}
-
 function parseReviewVerdict(text: string): "approved" | "changes_requested" {
   const upper = text.toUpperCase();
   if (/\bVERDICT\s*:\s*CHANGES_REQUESTED\b/.test(upper)) return "changes_requested";
@@ -334,10 +311,12 @@ export class ParallelRunner {
       throw new Error("No employee candidates available for parallel run.");
     }
 
-    const rawSubtasks =
-      request.subtasks && request.subtasks.length > 0
-        ? request.subtasks
-        : defaultTwoWorkerSubtasks(goal, knownIds);
+    // Splitting a goal is the Brain's job. Inventing "part A" and "part B" here would only look like planning.
+    if (!request.subtasks?.length) {
+      this.activeRuns.delete(runId);
+      throw new Error("parallel.run needs explicit subtasks. Use project.start to have the Brain plan the goal.");
+    }
+    const rawSubtasks = request.subtasks;
 
     const planCandidateObj = {
       goalSummary: goal.slice(0, 220),
@@ -611,7 +590,11 @@ export class ParallelRunner {
             .map((f) => `--- FILE: ${f.relPath} (sha256:${f.sha256.slice(0, 10)}) ---\n${f.preview}`)
             .join("\n\n");
 
-    const runOneSubtask = async (subtask: PlanSubtask, wave: number): Promise<ParallelWorkerRecord> => {
+    const runOneSubtask = async (
+      subtask: PlanSubtask,
+      wave: number,
+      failedRoutes: ReadonlyMap<string, string> = new Map(),
+    ): Promise<ParallelWorkerRecord> => {
       const t0Date = this.now();
       const t0 = t0Date.getTime();
       const roleKey: "manager" | "builder" | "reviewer" = subtask.role;
@@ -625,12 +608,21 @@ export class ParallelRunner {
       const preferredId =
         subtaskPref ?? `${config[roleKey].primary.provider}/${config[roleKey].primary.modelId}`;
 
-      const decision = assignEmployeeForSubtask(subtask, candidatePool, {
-        nowMs: t0,
-        requireZeroCost,
-        pinnedCandidateId: pinnedId,
-        preferredCandidateId: preferredId,
-      });
+      const decision = assignEmployeeForSubtask(
+        subtask,
+        candidatePool.filter((c) => !failedRoutes.has(c.id)),
+        {
+          nowMs: t0,
+          requireZeroCost,
+          pinnedCandidateId: pinnedId,
+          preferredCandidateId: preferredId,
+        },
+      );
+      if (failedRoutes.size > 0 && decision.selected) {
+        decision.fallbackUsed = true;
+        decision.fallbackReason = Array.from(failedRoutes, ([id, why]) => `${id} failed: ${why}`).join("; ");
+        decision.reason = `Replacement ${decision.selected.id}. ${decision.fallbackReason}`;
+      }
       routingDecisions.push(decision);
 
       if (!decision.selected) {
@@ -973,6 +965,24 @@ export class ParallelRunner {
       }
     };
 
+    /**
+     * Runs a subtask and, if its provider fails, hands it to the next eligible route in a fresh
+     * worktree. Each route is tried at most once; a pinned worker or cancelled run is never replaced.
+     */
+    const runWithReplacement = async (subtask: PlanSubtask, wave: number): Promise<ParallelWorkerRecord> => {
+      const failedRoutes = new Map<string, string>();
+      let record = await runOneSubtask(subtask, wave);
+      while (record.status === "failed" && !record.pinned && record.provider && !controller.signal.aborted) {
+        failedRoutes.set(`${record.provider}/${record.modelId}`, (record.error ?? "unknown error").slice(0, 200));
+        const next = await runOneSubtask(subtask, wave, failedRoutes);
+        if (next.status === "paused_no_eligible_route") {
+          return { ...record, error: `${record.error} No other eligible route is available.` };
+        }
+        record = next;
+      }
+      return record;
+    };
+
     // Wave-based topological scheduler with bounded concurrency (MAX_PARALLEL_WORKERS = 2).
     let wave = 0;
     while (completedIds.size + failedIds.size + workers.filter((w) => w.status === "skipped").length < plan.subtasks.length) {
@@ -1066,7 +1076,7 @@ export class ParallelRunner {
       const batch = ready.slice(0, concurrencyLimit);
       for (const st of batch) dispatched.add(st.id);
 
-      const settled = await Promise.allSettled(batch.map((st) => runOneSubtask(st, wave)));
+      const settled = await Promise.allSettled(batch.map((st) => runWithReplacement(st, wave)));
       for (let i = 0; i < settled.length; i++) {
         const res = settled[i]!;
         const st = batch[i]!;
@@ -1273,6 +1283,49 @@ export class ParallelRunner {
 }
 
 /**
+ * Checks an approval against what the run itself recorded, so only the exact candidate that was
+ * tested and shown to the user can reach main. Returns null when the merge may proceed.
+ */
+function refuseMerge(
+  run: StoredWorkflow | null,
+  input: {
+    repoRoot: string;
+    candidatePath: string;
+    includedFiles: readonly string[];
+    expectedBaseHeadSha: string;
+  },
+): Pick<ApplyWorktreeResult, "status" | "message"> | null {
+  const stale = (why: string) => ({
+    status: "paused_stale_candidate" as const,
+    message: `Nothing was merged: ${why}. Run the task again to get a fresh tested candidate.`,
+  });
+  if (!run) return stale("this run is not recorded");
+  if (run.status === "completed" && run.activeNodeId === "merged") {
+    return { status: "already_merged", message: "This run was already merged. Nothing was written again." };
+  }
+  if (run.status !== "awaiting_merge_approval") return stale(`this run is "${run.status}", not awaiting merge approval`);
+
+  const recorded = JSON.parse(run.graphJson) as {
+    candidatePath?: string | null;
+    candidateHash?: string | null;
+    includedFiles?: string[];
+    baseHeadSha?: string | null;
+  };
+  const samePath = (a?: string | null, b?: string | null) =>
+    Boolean(a && b && existsSync(a) && existsSync(b) && realpathSync(a) === realpathSync(b));
+  if (!samePath(run.projectRoot, input.repoRoot)) return stale("the approval names a different repository");
+  if (!samePath(recorded.candidatePath, input.candidatePath)) return stale("the approval names a different candidate folder");
+  if (recorded.baseHeadSha !== input.expectedBaseHeadSha) return stale("the approval names a different base commit");
+  if (JSON.stringify([...(recorded.includedFiles ?? [])].sort()) !== JSON.stringify([...input.includedFiles].sort())) {
+    return stale("the approval lists different files");
+  }
+  if (hashCandidate(input.candidatePath, input.expectedBaseHeadSha, input.includedFiles) !== recorded.candidateHash) {
+    return stale("the candidate changed after its tests ran");
+  }
+  return null;
+}
+
+/**
  * Applies a verified combined candidate to the main repo ONLY after explicit human approval.
  * Preserves dirty user files and rejects stale base HEAD revisions.
  */
@@ -1287,6 +1340,11 @@ export function approveMergeCandidate(
     humanApproved: boolean;
   },
 ): ApplyWorktreeResult {
+  const run = store.getWorkflow(input.runId);
+  const refusal = refuseMerge(run, input);
+  if (refusal) {
+    return { ...refusal, appliedFiles: [], baseHeadSha: input.expectedBaseHeadSha };
+  }
   const res = applyApprovedWorktreeToMain(
     input.repoRoot,
     input.candidatePath,
@@ -1305,7 +1363,7 @@ export function approveMergeCandidate(
     revisionHash: input.expectedBaseHeadSha,
   });
   if (res.status === "applied") {
-    const existing = store.getWorkflow(input.runId);
+    const existing = run;
     if (existing) {
       store.saveWorkflow({
         id: existing.id,
