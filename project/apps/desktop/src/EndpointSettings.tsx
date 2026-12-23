@@ -22,10 +22,10 @@ function AddressRow({ name, address, open, what, inTauri }: { name: string; addr
   );
 }
 
-/** Where the models live, and the optional larger planner on a server the user runs. */
+/** Where the models live, and an optional server of the user's own. */
 export function EndpointSettings({ call, connected, inTauri, onSaved }: { call: WorkerCall; connected: boolean; inTauri: boolean; onSaved: (url: string, model: string) => void }) {
   const [url, setUrl] = useState("");
-  const [model, setModel] = useState("qwen3-32b");
+  const [model, setModel] = useState("");
   const [key, setKey] = useState("");
   const [skipThinking, setSkipThinking] = useState(true);
   const [seconds, setSeconds] = useState(180);
@@ -78,10 +78,10 @@ export function EndpointSettings({ call, connected, inTauri, onSaved }: { call: 
       </div>
 
       <form className="drawer-section" onSubmit={(e) => { e.preventDefault(); void save(); }}>
-        <h3>Bigger planner, such as Qwen3 32B</h3>
-        <p className="hint">Optional. Paste the address of a server that runs the model: LM Studio, vLLM, or a hosted one. It must start with https://, or http://localhost.</p>
+        <h3>Your own model server</h3>
+        <p className="hint">Optional. Only for people who already run a model in LM Studio, vLLM or a hosted service. Its model becomes your planner. The address must start with https://, or http://localhost.</p>
         <label className="field">Address<input className="input" value={url} onChange={(e) => setUrl(e.target.value)} placeholder="https://your-server/v1" /></label>
-        <label className="field">Model name<input className="input" value={model} onChange={(e) => setModel(e.target.value)} placeholder="qwen3-32b" /></label>
+        <label className="field">Model name<input className="input" value={model} onChange={(e) => setModel(e.target.value)} placeholder="The name your server lists" /></label>
         {inTauri
           ? <label className="field">API key, if the server needs one<input className="input" type="password" autoComplete="off" spellCheck={false} value={key} onChange={(e) => setKey(e.target.value)} placeholder="Leave empty to keep the current one" /></label>
           : <p className="hint">If the server needs a key, add it in the Relay desktop app.</p>}
@@ -95,10 +95,6 @@ export function EndpointSettings({ call, connected, inTauri, onSaved }: { call: 
           {isWebAddress(url) && !inTauri && <a className="btn" href={modelsUrl(url)} target="_blank" rel="noreferrer">Open its model list</a>}
         </div>
         {note && <div className={`notice ${note.ok ? "notice-ok" : "notice-warn"}`} role="status">{note.text}</div>}
-        <details>
-          <summary className="hint">Is your 32B model running on Kaggle?</summary>
-          <p className="hint">A Kaggle notebook has no address that Relay can call, so it cannot be a live planner. You can still use its plans: start a team run, then open “Use a plan from a model Relay cannot reach” under the proposed plan.</p>
-        </details>
       </form>
     </>
   );

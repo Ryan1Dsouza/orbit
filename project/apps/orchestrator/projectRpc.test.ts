@@ -177,6 +177,18 @@ describe("project RPC", { timeout: 60_000 }, () => {
     expect(w.calls).toHaveLength(0);
   });
 
+  it("tries a model that is turned off without putting it on the team, but never a paid one", async () => {
+    const w = worker();
+    const all = async () => (await w.rpc<{ employees: { id: string; provider: string; enabled: boolean }[] }>("employees.list")).employees;
+    const id = async (p: string) => (await all()).find((e) => e.provider === p)!.id;
+    const local = (await all()).find((e) => e.provider === "ollama")!;
+    const { state, detail, tested, currentTask, health, record, ...saved } = local as Record<string, unknown>;
+    await w.rpc("employees.save", { employee: { ...saved, enabled: false } });
+    expect(await w.rpc("employees.benchmark", { id: local.id })).toMatchObject({ results: [{ passed: false }, { passed: false }], problem: null });
+    expect((await all()).find((e) => e.id === local.id)!.enabled).toBe(false);
+    await expect(w.rpc("employees.benchmark", { id: await id("codex"), authorized: true })).rejects.toThrow(/cannot be benchmarked/);
+  });
+
   it("adds discovered models turned off", async () => {
     const w = worker();
     await w.rpc("brain.save", { routes: [], customEndpoint: { baseUrl: "https://brain.example/v1", modelId: "qwen3-32b" } });

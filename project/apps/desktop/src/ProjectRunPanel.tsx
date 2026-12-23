@@ -4,7 +4,6 @@ import { AgentPanels, roleName } from "./AgentPanels";
 import { Workbench } from "./Workbench";
 import { ClaudeReview, TeamReview } from "./OutsideHelp";
 import { LiveTerminal } from "./LiveTerminal";
-import { OfflinePlan } from "./OfflinePlan";
 import { PlanReady } from "./PlanReady";
 import {
   errorText, words,
@@ -203,7 +202,7 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
   const waiting = open.length > 0 ? "answer the question below"
     : proposing ? "your plan is ready, approve it to start building"
     : run.status === "awaiting_merge_approval" ? "the work is ready, check it and approve the merge"
-    : run.status === "awaiting_offline_plan" ? "add an offline plan"
+    : run.status === "awaiting_offline_plan" ? "start planning"
     : run.status === "needs_attention" ? "the team is stuck, see the message above"
     : null;
   const removeTask = (id: string) =>
@@ -365,16 +364,7 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
       )}
 
       {run.status === "awaiting_offline_plan" && (
-        <>
-          <OfflinePlan call={call} runId={runId} busy={busy} act={act} />
-          <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => void act(() => call("project.resume", { runId }))}>Plan with the connected Brain instead</button>
-        </>
-      )}
-      {proposing && !draft && (
-        <details>
-          <summary>Use a plan from a model Relay cannot reach (offline)</summary>
-          <OfflinePlan call={call} runId={runId} busy={busy} act={act} />
-        </details>
+        <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void act(() => call("project.resume", { runId }))}>Plan with your chosen model</button>
       )}
 
       {["paused", "interrupted", "needs_attention", "awaiting_merge_approval"].includes(run.status) && (

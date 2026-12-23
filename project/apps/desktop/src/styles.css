@@ -2535,3 +2535,21 @@ details.drawer-section[open] > * + * { margin-top: 10px; }
   .source-models > li, .specialists > li { grid-template-columns: 1fr; justify-items: start; padding: 8px 0; }
   .source-result { grid-column: 1; }
 }
+
+/* Suggested setup */
+.advice { display: grid; gap: 14px; justify-items: start; padding: 20px 24px 24px; border-radius: var(--radius-md); background: var(--bg-subtle); }
+.advice > * { margin: 0; }
+.advice > p { max-width: 74ch; }
+.advice .section-head, .advice-rows, .advice-jobs { width: 100%; }
+.advice-rows { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.advice-rows > li { display: grid; grid-template-columns: 230px minmax(0, 1fr); gap: 16px; color: var(--text-secondary); }
+.advice-rows > li strong { color: var(--text); }
+.advice-rows > li.is-waiting, .advice-rows > li.is-waiting strong { color: var(--text-muted); }
+.advice-rows > li.is-testing span { color: var(--accent); }
+.advice details .advice-rows { margin-top: 10px; }
+.advice-jobs { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 20px; }
+.advice-jobs dt { color: var(--text-secondary); }
+.advice-jobs dd { display: grid; gap: 2px; margin: 0; }
+.advice-jobs dd strong { font-size: 17px; }
+.advice-jobs dd span { font-size: 13.5px; color: var(--text-secondary); }
+@media (max-width: 760px) { .advice-rows > li { grid-template-columns: 1fr; gap: 0; } }

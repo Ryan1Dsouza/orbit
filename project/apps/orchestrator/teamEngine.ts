@@ -85,7 +85,7 @@ export type RoleAssignment = z.infer<typeof RoleAssignmentSchema>;
 export const CustomOpenAiConfigSchema = z.strictObject({
   baseUrl: z.string().url().max(300),
   modelId: z.string().min(1).max(160),
-  label: z.string().min(1).max(80).default("Custom OpenAI-Compatible (Kaggle / Colab / LM Studio)"),
+  label: z.string().min(1).max(80).default("Your own model server"),
   /** For Qwen3 and similar on llama.cpp, vLLM or SGLang: answer directly instead of thinking first. Other servers may refuse the field. */
   disableThinking: z.boolean().optional(),
 });
@@ -102,7 +102,7 @@ export type TeamConfig = z.infer<typeof TeamConfigSchema>;
 
 export function buildDefaultTeamConfig(): TeamConfig {
   return {
-    // Default Brain: local Ollama qwen3.5:4b (zero spend); optional cloud 32B tried when configured.
+    // Default Brain: local Ollama qwen3.5:4b (zero spend); the user's own server is tried when configured.
     manager: {
       primary: { provider: "ollama", modelId: PREFERRED_OLLAMA_MODEL },
       fallbacks: [
@@ -660,9 +660,9 @@ export async function callSingleTarget(options: {
       return { text, model };
     }
 
-    // custom-openai (Kaggle T4x2 / Colab / LM Studio hook — opt-in, no default paid calls)
+    // custom-openai (the user's own server: opt-in, no default paid calls)
     if (!options.customEndpoint?.baseUrl) {
-      throw new Error("No custom OpenAI-compatible endpoint URL configured (e.g. Kaggle/Colab/LM Studio).");
+      throw new Error("No custom OpenAI-compatible endpoint URL configured (e.g. LM Studio).");
     }
     const base = validateCustomEndpointUrl(options.customEndpoint.baseUrl);
     const endpoint = base.pathname.endsWith("/chat/completions")

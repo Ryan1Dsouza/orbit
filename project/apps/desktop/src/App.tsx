@@ -65,8 +65,6 @@ const EXAMPLE_WORKSPACE_TASK =
 const EXAMPLE_INLINE_TASK =
   "Fix freeShipping(totalCents, discountCents) so orders with totalCents - discountCents >= 5000 qualify. Test (5000,0)=true, (4999,0)=false, (6000,1500)=false, (5000,5000)=false, (9999,4999)=true.";
 
-/** Menu choice that opens Settings instead of choosing a model. */
-const ADD_ENDPOINT = "add-endpoint";
 
 const DEFAULT_TEAM: TeamConfig = {
   manager: {
@@ -100,7 +98,7 @@ function shortProviderName(provider: string): string {
   if (provider === "ollama") return "Local Qwen";
   if (provider === "opencode") return "OpenCode";
   if (provider === "codex") return "Codex CLI";
-  if (provider === "custom-openai") return "Cloud 32B";
+  if (provider === "custom-openai") return "Your server";
   if (provider === "relay-verifier") return "Host checks";
   if (provider === "relay-supervisor") return "Supervisor";
   if (provider === "relay-policy") return "Safety gate";
@@ -305,7 +303,7 @@ export function App() {
   const [claudeMcp, setClaudeMcp] = useState<ClaudeDesktopMcpStatus | null>(null);
   const [teamConfig, setTeamConfig] = useState<TeamConfig>(DEFAULT_TEAM);
   const [customUrl, setCustomUrl] = useState("");
-  const [customModel, setCustomModel] = useState("qwen3-32b");
+  const [customModel, setCustomModel] = useState("");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   // Tasks run + patch approval state
@@ -1141,10 +1139,6 @@ export function App() {
 
   const updateRolePrimary = useCallback(
     (role: "manager" | "builder" | "reviewer", raw: string) => {
-      if (raw === ADD_ENDPOINT) {
-        setSettingsOpen(true);
-        return;
-      }
       // Check if user selected an IDE-assisted/MCP Builder (no silent fallback to local Qwen!).
       if (role === "builder" && (raw.startsWith("antigravity-ide::") || raw.startsWith("cursor::") || raw.startsWith("vscode::"))) {
         const opt = activeIdeProfile?.agents.find((a) => a.id === raw);
@@ -1419,11 +1413,11 @@ export function App() {
 
     const cfg: TeamConfig = {
       ...teamConfig,
-      customEndpoint: customUrl.trim()
+      customEndpoint: customUrl.trim() && customModel.trim()
         ? {
           baseUrl: customUrl.trim(),
-          modelId: customModel.trim() || "qwen3-32b",
-          label: "Custom Cloud / Kaggle 32B",
+          modelId: customModel.trim(),
+          label: "Your server",
         }
         : null,
     };
@@ -1499,11 +1493,11 @@ export function App() {
     const scopeToken = projectGuardRef.current.capture();
     const effectiveCfg: TeamConfig = {
       ...teamConfig,
-      customEndpoint: customUrl.trim()
+      customEndpoint: customUrl.trim() && customModel.trim()
         ? {
           baseUrl: customUrl.trim(),
-          modelId: customModel.trim() || "qwen3-32b",
-          label: "Custom Cloud / Kaggle 32B",
+          modelId: customModel.trim(),
+          label: "Your server",
         }
         : teamConfig.customEndpoint ?? null,
     };
@@ -1595,11 +1589,11 @@ export function App() {
     const scopeToken = projectGuardRef.current.capture();
     const effectiveCfg: TeamConfig = {
       ...teamConfig,
-      customEndpoint: customUrl.trim()
+      customEndpoint: customUrl.trim() && customModel.trim()
         ? {
           baseUrl: customUrl.trim(),
-          modelId: customModel.trim() || "qwen3-32b",
-          label: "Custom Cloud / Kaggle 32B",
+          modelId: customModel.trim(),
+          label: "Your server",
         }
         : teamConfig.customEndpoint ?? null,
     };
@@ -1933,13 +1927,12 @@ export function App() {
         label: `Claude Code CLI · sonnet (${claudeTag})`,
       },
     ];
-    if (customUrl.trim()) {
+    if (customUrl.trim() && customModel.trim()) {
       opts.unshift({
-        value: `custom-openai::${customModel.trim() || "qwen3-32b"}`,
-        label: `Cloud / Kaggle 32B · ${customModel.trim() || "qwen3-32b"}`,
+        value: `custom-openai::${customModel.trim()}`,
+        label: `Your server, ${customModel.trim()}`,
       });
     }
-    else opts.push({ value: ADD_ENDPOINT, label: "Qwen3 32B (add its address first)" });
     return opts;
   }, [ollamaReady, groqReady, geminiReady, customUrl, customModel, adaptersMatrix, extCliItems, authorizedCliProviders]);
 

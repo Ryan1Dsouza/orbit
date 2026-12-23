@@ -338,12 +338,12 @@ export function buildIdeAgentCatalog(options: {
     },
   ];
 
-  if (options.customEndpointUrl?.trim()) {
+  if (options.customEndpointUrl?.trim() && options.customModelId?.trim()) {
     sharedDirectOptions.unshift({
-      id: `custom-openai::${options.customModelId?.trim() || "qwen3-32b"}`,
-      label: `Cloud / Kaggle 32B · ${options.customModelId?.trim() || "qwen3-32b"}`,
+      id: `custom-openai::${options.customModelId.trim()}`,
+      label: `Your server, ${options.customModelId.trim()}`,
       provider: "custom-openai",
-      modelId: options.customModelId?.trim() || "qwen3-32b",
+      modelId: options.customModelId.trim(),
       dispatchMode: "direct_automated",
       accountVerified: false,
       selectableForAutoRun: true,

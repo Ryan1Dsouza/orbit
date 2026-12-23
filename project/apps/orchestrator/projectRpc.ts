@@ -40,6 +40,8 @@ const BrainSettingsSchema = z.strictObject({
 type BrainSettings = z.infer<typeof BrainSettingsSchema>;
 
 const LOCAL_BRAIN: z.infer<typeof RouteSchema> = { provider: "ollama", modelId: PREFERRED_OLLAMA_MODEL };
+/** Run id of the coding exercises, which belong to no project. */
+const EXERCISE = "benchmark";
 const OLLAMA_CONTEXT = 12_288;
 
 export interface ProjectServicesOptions {
@@ -124,7 +126,8 @@ export function createProjectServices(o: ProjectServicesOptions) {
     });
     const reply = await callModel(req, onText).catch(async (err: unknown) => {
       // A builder whose Gemini model is full continues on another one behind the same key. The Brain has its own list.
-      if (req.route.provider !== "gemini" || !req.workspace || heard) throw err;
+      // An exercise measures one model, so nobody may answer for it.
+      if (req.route.provider !== "gemini" || !req.workspace || req.workspace.runId === EXERCISE || heard) throw err;
       await gemini.refresh();
       let last = err;
       for (const modelId of gemini.known().filter((m) => m !== req.route.modelId)) {
@@ -275,7 +278,8 @@ export function createProjectServices(o: ProjectServicesOptions) {
     const e = (await registry.list()).find((x) => x.id === employeeId);
     if (!e) throw new Error("That employee was not found.");
     if (e.cost !== "local" && !authorized) throw new Error(`${e.label} runs outside this computer and may use quota or money. Confirm the benchmark first.`);
-    if (!["available", "unverified"].includes(e.state)) throw new Error(`${e.label} cannot be benchmarked: ${e.detail}`);
+    // Trying a free model does not put it on the team, so it may be off.
+    if (!["available", "unverified"].includes(e.state) && !(e.state === "disabled" && e.cost !== "paid" && e.connection === "autonomous")) throw new Error(`${e.label} cannot be benchmarked: ${e.detail}`);
     const results = [];
     for (const b of BENCHMARKS) {
       const dir = mkdtempSync(path.join(os.tmpdir(), "relay-bench-"));
@@ -288,7 +292,7 @@ export function createProjectServices(o: ProjectServicesOptions) {
         const { text } = await call({
           route: e, system: "You are a careful JavaScript developer. Reply with only the requested file in one fenced block.",
           user: `${b.prompt}\nLabel the block exactly: \`\`\`js path=${b.file}`, signal: new AbortController().signal, timeoutMs: 120_000, maxOutputTokens: 1_500,
-          workspace: { runId: "benchmark", taskId: b.id, projectRoot: dir, worktreeId: "", worktreePath: dir },
+          workspace: { runId: EXERCISE, taskId: b.id, projectRoot: dir, worktreeId: "", worktreePath: dir },
         });
         const code = /```[^\n]*\n([\s\S]*?)```/.exec(text)?.[1];
         if (!code) throw new Error("The reply contained no file.");
@@ -307,7 +311,7 @@ export function createProjectServices(o: ProjectServicesOptions) {
         rmSync(dir, { recursive: true, force: true });
       }
       registry.finish({
-        employeeId: e.id, runId: "benchmark", taskId: b.id, role: "general", language: "javascript", passed,
+        employeeId: e.id, runId: EXERCISE, taskId: b.id, role: "general", language: "javascript", passed,
         failureKind: kind, repairs: 0, latencyMs: Date.now() - t0, source: "benchmark", detail,
       });
       results.push({ id: b.id, passed, latencyMs: Date.now() - t0, detail });

@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ProviderList } from "./ProviderList";
+import { SetupAdvice } from "./SetupAdvice";
+import type { Suggestion } from "../../orchestrator/recommend";
 import { errorText, isStuck, modelTitle, standInsFor, stuckReason, type BrainSettings, type BrainStatus, type Employee, type KeyStatus, type ProviderFound, type TeamSettings, type WorkerCall } from "./projectTypes";
 
 const WHERE = { local: "Runs on this computer", free_tier: "Online, free within limits", paid: "Uses your paid plan" };
@@ -36,6 +38,7 @@ export function EmployeesPanel({ call, inTauri, onAddEndpoint, setUp = null, chi
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [advising, setAdvising] = useState(false);
   const [tested, setTested] = useState<Record<string, Tested>>({});
 
   const load = useCallback(async () => {
@@ -111,6 +114,28 @@ export function EmployeesPanel({ call, inTauri, onAddEndpoint, setUp = null, chi
       await call("employees.save", { employee: profile({ ...e, enabled, pinnedRoles, roles: e.id === id && e.roles.length ? [...new Set([...e.roles, ...roles])] : e.roles }) });
     }
   });
+  /** Saves a suggested setup in one go. Models that got no job stay on or off as they were. */
+  const useSetup = async (s: Suggestion): Promise<boolean> => {
+    let saved = false;
+    await act(async () => {
+      setTested({});
+      const jobs = (id: string) => [...(s.builder?.id === id ? buildRoles(settings) : []), ...(s.reviewer?.id === id ? ["reviewer"] : [])];
+      const freed = [...(s.builder ? buildRoles(settings) : []), "reviewer"];
+      // The chosen models first, so that no job is without one if saving stops halfway.
+      const chosen = (e: Employee) => [s.builder, s.reviewer, s.backup].some((m) => m?.id === e.id);
+      for (const e of employees.filter((x) => x.connection === "autonomous").sort((a, b) => Number(chosen(b)) - Number(chosen(a)))) {
+        const pinnedRoles = [...e.pinnedRoles.filter((r) => !freed.includes(r)), ...jobs(e.id)];
+        const enabled = e.enabled || chosen(e);
+        if (enabled === e.enabled && [...pinnedRoles].sort().join() === [...e.pinnedRoles].sort().join()) continue;
+        // A model kept for certain work could not take over any other.
+        await call("employees.save", { employee: profile({ ...e, enabled, pinnedRoles, roles: chosen(e) ? [] : e.roles }) });
+      }
+      if (s.planner) await call("brain.save", { ...brain, routes: [{ provider: s.planner.provider, modelId: s.planner.modelId }] });
+      saved = true;
+    });
+    if (saved) setNote("The suggested setup is in use. You can still change each model above.");
+    return saved;
+  };
   const choosePlanner = (value: string) => {
     if (value === ADD_ENDPOINT) return onAddEndpoint();
     const cut = value.indexOf("/");
@@ -219,12 +244,12 @@ export function EmployeesPanel({ call, inTauri, onAddEndpoint, setUp = null, chi
     <section aria-label="Your team" className="team">
       {error && <div className="notice notice-err" role="alert">{error}</div>}
       <ol className="lineup">
-        {leg("plans", "Plans", "Turns your goal into steps", plannerStatus(),
+        {leg("plans", "Plans", "The brain. Turns your goal into steps", plannerStatus(),
           <select id="leg-plans" className="select" disabled={busy} value={plannerId} onChange={(ev) => choosePlanner(ev.target.value)}>
             {own && <option value={`custom-openai/${own.modelId}`}>{modelTitle(own.modelId)} (your server)</option>}
             {!planner && plannerRoute.provider !== "custom-openai" && <option value={plannerId}>{modelTitle(plannerRoute.modelId)}</option>}
             {options(choices.filter((e) => e.provider !== "custom-openai" && e.provider !== "codex" && e.provider !== "claude-code"), planner?.provider === "custom-openai" ? undefined : planner)}
-            <option value={ADD_ENDPOINT}>{own ? "Change your server…" : "Add your own server…"}</option>
+            {own && <option value={ADD_ENDPOINT}>Change your server…</option>}
           </select>)}
         {leg("builds", "Builds", "Writes the code and its tests", mixed ? mixedStatus() : statusOf(builder, buildRoles(settings)),
           <select id="leg-builds" className="select" disabled={busy} value={builder?.id ?? ""} onChange={(ev) => void assign(buildRoles(settings), ev.target.value)}>
@@ -237,8 +262,11 @@ export function EmployeesPanel({ call, inTauri, onAddEndpoint, setUp = null, chi
       </ol>
       <div className="lineup-foot">
         <button type="button" className="btn" disabled={busy || testing} onClick={() => void testTeam()}>{testing ? "Testing…" : "Test my team"}</button>
-        <span className="hint">Asks each model one short question. Nothing reaches your project until you approve it.</span>
+        {!advising && <button type="button" className="btn" disabled={busy || testing || looking || !found} onClick={() => setAdvising(true)}>Suggest a setup</button>}
+        <span className="hint">A test asks each model one short question.</span>
       </div>
+      {advising && <SetupAdvice names={{ ...NAMES, gemini: "Google (Gemini)" }} call={call} onAccept={useSetup} onClose={() => { setAdvising(false); void load(); }}
+        models={choices.filter((e) => e.cost !== "paid" && !PLAN_BASED.has(e.provider) && e.provider !== "custom-openai" && provider(e.provider)?.state === "ready")} />}
 
       <div className="team-part">
         <div className="section-head">
@@ -277,7 +305,7 @@ export function EmployeesPanel({ call, inTauri, onAddEndpoint, setUp = null, chi
       <details className="fold">
         <summary>More options <span>limits, quick changes and planner history</span></summary>
         <div className="team-options">
-          <label>Steps built at the same time<select className="select" disabled={busy} value={settings.maxWorkers} onChange={(e) => void saveSettings({ maxWorkers: Number(e.target.value) })}>{[1, 2, 3, 4].map((n) => <option key={n}>{n}</option>)}</select></label>
+          <label>How many steps to build at once<small>With 2, two models work side by side on parts that do not depend on each other. Higher is faster, but reaches free limits sooner</small><select className="select" disabled={busy} value={settings.maxWorkers} onChange={(e) => void saveSettings({ maxWorkers: Number(e.target.value) })}>{[1, 2, 3, 4].map((n) => <option key={n}>{n}</option>)}</select></label>
           <label>Other models to try when one fails<select className="select" disabled={busy} value={settings.maxReplacements} onChange={(e) => void saveSettings({ maxReplacements: Number(e.target.value) })}>{[0, 1, 2, 3, 4].map((n) => <option key={n}>{n}</option>)}</select></label>
           <label>Let another model take over when yours cannot work<small>For example at its usage limit. It never costs more than your choice, and a local model is only replaced by a local one</small><input type="checkbox" role="switch" disabled={busy} checked={settings.backup} onChange={(e) => void saveSettings({ backup: e.target.checked })} /></label>
           <label>Allow models that use a paid plan<input type="checkbox" role="switch" disabled={busy} checked={settings.allowPaid} onChange={(e) => void saveSettings({ allowPaid: e.target.checked })} /></label>
