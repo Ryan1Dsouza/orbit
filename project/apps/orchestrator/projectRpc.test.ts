@@ -89,8 +89,10 @@ describe("project RPC", { timeout: 60_000 }, () => {
     const root = w.project();
     const { runId } = await w.rpc<{ runId: string }>("project.start", { goal: "Add a sum helper", projectRoot: root });
     await w.wait(runId, "awaiting_plan_approval");
+    await expect(w.rpc("project.look", { runId, start: true })).rejects.toThrow(/once its tests have passed/);
     await w.rpc("project.approve", { runId });
     await w.wait(runId, "awaiting_merge_approval");
+    expect(await w.rpc("project.look", { runId })).toMatchObject({ url: null, canStart: false });
     await expect(w.rpc("project.merge", { runId })).rejects.toThrow(/humanApproved/);
     expect(await w.rpc("project.merge", { runId, humanApproved: true })).toMatchObject({ status: "applied" });
     expect(fs.existsSync(path.join(root, "sum.mjs"))).toBe(true);

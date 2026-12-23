@@ -246,7 +246,7 @@ export class EmployeeRegistry {
   /** Deterministic choice for one task, with the reasons a person can check. */
   async select(
     task: Pick<PlanTask, "role" | "files" | "employeeId">,
-    options: { exclude?: ReadonlySet<string>; avoid?: ReadonlySet<string> } = {},
+    options: { exclude?: ReadonlySet<string>; avoid?: ReadonlySet<string>; /** The user chose task.employeeId by hand. */ byHand?: boolean } = {},
   ): Promise<Selection> {
     const everyone = await this.list();
     const usable = (e: EmployeeView) => ["available", "working", "unverified"].includes(e.state);
@@ -271,15 +271,17 @@ export class EmployeeRegistry {
         const repairs = basis.length ? basis.reduce((s, o) => s + o.repairs, 0) / basis.length : 0;
         const slow = Math.min(10, (e.record.averageLatencyMs ?? 0) / 30_000);
         const load = this.working.get(e.id)?.size ?? 0;
+        // The user's own pick wins. The planner's is a hint: it must not reorder a team the user has given this role.
+        const suggestion = task.employeeId !== e.id ? 0 : options.byHand ? 1_000 : e.roles.includes(task.role) ? 0 : 15;
         const score =
           rate * 100 - repairs * 5 - slow - load * 4 - (e.priority - 1) * 2 -
-          (e.state === "unverified" ? 10 : 0) + (task.employeeId === e.id ? 15 : 0) + (e.roles.includes(task.role) ? 40 : 0) - (options.avoid?.has(e.id) ? 12 : 0);
+          (e.state === "unverified" ? 10 : 0) + suggestion + (e.roles.includes(task.role) ? 40 : 0) - (options.avoid?.has(e.id) ? 12 : 0);
         const why = [
           basis.length > 0
             ? `passed ${wins} of ${basis.length} ${similar.length > 0 ? `similar (${task.role} or ${language})` : "earlier"} tasks`
             : "no recorded results yet, so its ability is unknown",
           e.state === "unverified" ? "connection not verified" : "available",
-          ...(task.employeeId === e.id ? ["recommended in the plan"] : []),
+          ...(suggestion ? [options.byHand ? "picked by you" : "recommended in the plan"] : []),
           ...(e.roles.includes(task.role) ? [`chosen for ${task.role} work in your team`] : []),
           ...(pinned.includes(e) ? [`pinned to ${task.role}`] : []),
           `priority ${e.priority}`,

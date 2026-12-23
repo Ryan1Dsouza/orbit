@@ -177,6 +177,17 @@ describe("employee selection", () => {
     expect(pick.ranked.find((r) => r.id === idOf("groq"))!.why).toMatch(/ability is unknown/);
   });
 
+  it("keeps the user's order for a role over the planner's hint, but not over the user's own pick", async () => {
+    const { reg, idOf } = registry();
+    const [first, second] = [idOf("groq"), idOf("gemini")];
+    reg.save({ ...reg.profiles().find((p) => p.id === first)!, roles: ["frontend"], priority: 1 });
+    reg.save({ ...reg.profiles().find((p) => p.id === second)!, roles: ["frontend"], priority: 2 });
+    const page = { role: "frontend", files: ["index.html"], employeeId: second };
+    expect((await reg.select(page)).employee!.id).toBe(first);
+    const local = await reg.select({ ...page, employeeId: idOf("ollama") }, { byHand: true });
+    expect([local.employee!.id, local.reason]).toEqual([idOf("ollama"), expect.stringContaining("picked by you")]);
+  });
+
   it("respects a pinned role and never quietly picks someone else", async () => {
     const { reg, idOf } = registry(["never"]);
     const groq = reg.profiles().find((p) => p.provider === "groq")!;

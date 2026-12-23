@@ -29,6 +29,7 @@ import { redactSecrets } from "./redact.js";
 import type { SessionSupervisor } from "./sessions.js";
 import type { RelayStore, TeamBusMessage } from "./store.js";
 import { LiveFeed, type AgentLive } from "./liveFeed.js";
+import { pageIn } from "./projectPreview.js";
 import { EDITS_IN_PLACE } from "./antigravityWorker.js";
 import { checkFiles, describeTestFailure, editRules, parseWorkerReply, relevantFiles, replyRules, screenEdits, type WorkerReply } from "./workerReply.js";
 import {
@@ -130,6 +131,8 @@ export interface ProjectRunState {
   requirements: string[];
   tasks: Record<string, TaskState>;
   questions: RunQuestion[];
+  /** Tasks whose employee the user chose while editing the plan. */
+  handPicked?: string[];
   integration: ManagedWorktree | null;
   repairRounds: number;
   /** Who was already asked to fix which failing tests. */
@@ -430,6 +433,8 @@ export class ProjectRunner {
     if (edited !== undefined) {
       const check = validatePlan(edited, await this.planEnvironment(s));
       if (!check.plan) throw new Error(`The edited plan cannot run. ${check.errors.join(" ")}`);
+      const before = new Map(s.plan!.tasks.map((t) => [t.id, t.employeeId]));
+      s.handPicked = check.plan.tasks.filter((t) => t.employeeId && t.employeeId !== before.get(t.id)).map((t) => t.id);
       s.plan = check.plan;
       s.planSource = "user";
       s.planNotes = check.adjustments;
@@ -505,6 +510,21 @@ export class ProjectRunner {
     if (this.live.has(runId)) this.live.get(runId)!.wake();
     else if (["needs_attention", "awaiting_merge_approval"].includes(s.status)) this.run(s);
     return s;
+  }
+
+  /** Where the newest version of the run's page is. A task that is writing web files comes first. */
+  lookAt(runId: string): { root: string | null; from: "task" | "combined" | "project" | null; canStart: boolean } {
+    const s = this.liveState.get(runId) ?? this.get(runId);
+    const there = (root: string | undefined) => (root && pageIn(root) ? root : null);
+    const writing = (s.plan?.tasks ?? []).filter((t) => ["running", "waiting_answer"].includes(s.tasks[t.id]?.status ?? "") && t.files.some((f) => /\.(?:html|css)$/i.test(f)));
+    for (const t of writing) {
+      const root = there(s.tasks[t.id]!.worktree?.worktreePath);
+      if (root) return { root, from: "task", canStart: false };
+    }
+    if (s.status === "completed") return { root: there(s.projectRoot), from: "project", canStart: false };
+    const canStart = s.status === "awaiting_merge_approval" && Boolean(s.plan?.launch) && Boolean(s.integration && existsSync(s.integration.worktreePath));
+    const root = there(s.integration?.worktreePath) ?? (canStart ? s.integration!.worktreePath : null);
+    return { root, from: root ? "combined" : null, canStart };
   }
 
   /** The combined change, for the user to read before merging. */
@@ -893,7 +913,7 @@ export class ProjectRunner {
         return this.giveUp(s, task, `No acceptable result after ${LIMITS.attemptsPerTask} attempts. ${st.feedback.at(-1) ?? ""}`);
       }
       if (!employee) {
-        const pick = await this.o.registry.select(task, { exclude: failedHere });
+        const pick = await this.o.registry.select(task, { exclude: failedHere, byHand: s.handPicked?.includes(task.id) });
         if (!pick.employee) {
           const last = st.attempts.at(-1);
           return this.giveUp(s, task, failedHere.size > 0 ? `${last?.detail ?? "The assigned employee failed."} No other employee is available. ${pick.reason}` : pick.reason);

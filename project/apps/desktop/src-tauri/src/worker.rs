@@ -789,6 +789,7 @@ impl WorkerManager {
             | "project.get"
             | "project.diff"
             | "project.live"
+            | "project.look"
             | "project.pause"
             | "project.cancel"
             | "project.answer"
@@ -800,7 +801,7 @@ impl WorkerManager {
             | "brain.get"
             | "brain.save" => Duration::from_secs(10),
             // These return once work has been handed to the background; progress arrives as events.
-            "project.start" | "project.open" | "project.approve" | "project.resume" | "project.merge" | "project.planRequest" | "project.importPlan" | "employees.list" | "employees.cliStatus" | "agy.status" | "agy.join" | "agy.install" | "agy.login" | "brain.health" => {
+            "project.start" | "project.open" | "project.look" | "project.approve" | "project.resume" | "project.merge" | "project.planRequest" | "project.importPlan" | "employees.list" | "employees.cliStatus" | "agy.status" | "agy.join" | "agy.install" | "agy.login" | "brain.health" => {
                 Duration::from_secs(45)
             }
             // Runs the same OpenCode probe as providers.probe.

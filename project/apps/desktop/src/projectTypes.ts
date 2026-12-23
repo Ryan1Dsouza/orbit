@@ -148,5 +148,6 @@ export interface PlanRequestFile { fileName: string; request: unknown }
 export interface ImportPlanResult { accepted: boolean; problems: string[]; run: ProjectRun; request: unknown; fileName: string | null }
 
 export type WorkerCall = <T>(method: string, params?: Record<string, unknown>) => Promise<T>;
+export const isWorking = (s?: RunStatus) => s === "planning" || s === "running";
 export const words = (s: string) => s.replace(/_/g, " ").toLowerCase();
 export const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));

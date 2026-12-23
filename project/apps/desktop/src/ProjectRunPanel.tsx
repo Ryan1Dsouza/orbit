@@ -1,13 +1,14 @@
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AgentPanels, roleName } from "./AgentPanels";
+import { PagePreview } from "./PagePreview";
 import { CodeView } from "./CodeView";
 import { LiveTerminal } from "./LiveTerminal";
 import { OfflinePlan } from "./OfflinePlan";
 import { PlanReady } from "./PlanReady";
 import {
   errorText, words,
-  type AgentLive, type Employee, type PlanTask, type ProjectMessage, type ProjectPlan, type ProjectRun, type RunStatus, type TaskState, type WorkerCall,
+  isWorking, type AgentLive, type Employee, type PlanTask, type ProjectMessage, type ProjectPlan, type ProjectRun, type RunStatus, type TaskState, type WorkerCall,
 } from "./projectTypes";
 
 const TASK_BADGE: Record<TaskState["status"], [string, string]> = {
@@ -21,7 +22,6 @@ const RUN_NOTICE: Partial<Record<RunStatus, string>> = {
   awaiting_merge_approval: "notice-ok", completed: "notice-ok", needs_attention: "notice-warn",
   paused: "notice-warn", interrupted: "notice-warn", failed: "notice-err", cancelled: "notice-warn",
 };
-const isWorking = (s?: RunStatus) => s === "planning" || s === "running";
 
 const STAGES = ["Plan", "Build", "Test and review", "Merge"];
 /** How far the recorded run has come. Index of the stage it is in; 4 means everything is finished. */
@@ -58,6 +58,7 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
   const [error, setError] = useState<string | null>(null);
   const seq = useRef(0);
   const board = useRef<HTMLDivElement>(null);
+  const panel = useRef<HTMLElement>(null);
   const current = useRef(runId);
 
   const refresh = useCallback(async () => {
@@ -122,6 +123,12 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
     return () => clearInterval(t);
   }, [run?.status, refresh]);
 
+  // A run that has just started is what the user wants to watch.
+  const planning = run?.status === "planning";
+  useEffect(() => {
+    if (planning) panel.current?.scrollIntoView({ block: "start" });
+  }, [planning]);
+
   // The code view follows the accepted work: it is read again whenever a task is finished or reopened.
   const finished = run ? Object.values(run.tasks).map((t) => `${t.status}${t.attempts.length}`).join() : "";
   useEffect(() => {
@@ -168,7 +175,6 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
     { job: "Reviews", models: [modelOf(run.review?.employeeId ?? (lastReview?.type === "REVIEW_REQUESTED" && lastReview.recipient !== "user" ? lastReview.recipient : null))].flatMap((m) => m ?? []), none: "After the tests pass", active: reviewing, doing: "Reading the changes" },
   ];
   const shownTask = plan?.tasks.find((t) => t.id === picked) ?? plan?.tasks.find((t) => run.tasks[t.id]?.status === "running") ?? plan?.tasks[0];
-  const latest = messages.at(-1);
   const editTask = (id: string, patch: Partial<PlanTask>) =>
     setDraft((d) => {
       const base = d ?? structuredClone(run.plan!);
@@ -192,7 +198,7 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
     });
 
   return (
-    <section className="section run-panel" aria-label="Team run">
+    <section className="section run-panel" aria-label="Team run" ref={panel}>
       <div className="section-head">
         <h2 className="section-title"><span className="run-goal" title={run.goal}>{run.goal}</span></h2>
         <div className="run-actions">
@@ -218,6 +224,8 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
           </div>
         ))}
       </div>}
+
+      {!proposing && plan && !["cancelled", "failed"].includes(run.status) && <PagePreview key={run.runId} call={call} runId={run.runId} status={run.status} server={Boolean(plan.launch)} expected={plan.tasks.some((t) => t.files.some((f) => /\.html$/i.test(f)))} />}
 
       {proposing && plan && <PlanReady plan={plan} edited={draft !== null} degraded={run.planSource === "degraded"} busy={busy} modelName={(id) => modelOf(id)?.name ?? "Relay picks the model"} onApprove={approve} onDetails={() => board.current?.scrollIntoView({ block: "start" })} />}
       {(!proposing || run.planSource === "degraded") && <div className={`notice ${RUN_NOTICE[run.status] ?? ""}`} role="status">
@@ -248,7 +256,8 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
       ))}
 
       {plan && (
-        <>
+        <details className="run-more" open={!isWorking(run.status)}>
+          <summary>Tasks and all code</summary>
           <div className="run-board" ref={board}>
             <ul className="run-lanes" aria-label="Tasks">
               {plan.tasks.map((t) => {
@@ -313,7 +322,7 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
               ))}
             </details>
           )}
-        </>
+        </details>
       )}
 
       {proposing && (
@@ -382,7 +391,6 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
         <div className="notice notice-ok">To start it, open a terminal in <code>{run.projectRoot}</code> and run <code>{run.plan.launch}</code>. The port is 3000 unless the program says otherwise; set <code>PORT</code> to change it.</div>
       )}
 
-      {isWorking(run.status) && latest && <p className="run-latest"><strong>{words(latest.type)}</strong> {latest.body.replace(/\s+/g, " ").slice(0, 180)}</p>}
       <details>
         <summary>Activity log ({messages.length})</summary>
         <ol className="run-log">

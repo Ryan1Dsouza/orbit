@@ -307,9 +307,14 @@ export function createProjectServices(o: ProjectServicesOptions) {
       return runner.importPlan(q.runId, q.report);
     },
     "project.pause": (p) => runner.pause(run.parse(p).runId),
-    "project.cancel": (p) => runner.cancel(run.parse(p).runId),
+    "project.cancel": (p) => {
+      const { runId } = run.parse(p);
+      previews.closeLook(runId);
+      return runner.cancel(runId);
+    },
     "project.resume": (p) => {
       const q = run.extend({ requirement: z.string().max(2_000).optional() }).parse(p);
+      previews.closeLook(q.runId);
       return runner.resume(q.runId, q.requirement);
     },
     "project.answer": (p) => {
@@ -322,6 +327,15 @@ export function createProjectServices(o: ProjectServicesOptions) {
     },
     "project.live": (p) => ({ agents: runner.liveNow(run.parse(p).runId) }),
     "project.diff": (p) => ({ diff: runner.diff(run.parse(p).runId) }),
+    // Serves the page as files. The program itself runs only when the user presses start, after the tests have passed.
+    "project.look": async (p) => {
+      const q = run.extend({ start: z.literal(true).optional(), open: z.literal(true).optional() }).parse(p);
+      const at = runner.lookAt(q.runId);
+      if (q.start && !at.canStart) throw new Error("The app can be started once its tests have passed.");
+      const shown = await previews.look(q.runId, at.root, q.start ? runner.get(q.runId).plan!.launch : null);
+      if (q.open && shown) openLink(shown.url);
+      return { url: shown?.url ?? null, version: shown?.version ?? "", from: shown ? at.from : null, app: shown?.app ?? false, canStart: at.canStart };
+    },
     // Runs only code the user has already approved and merged.
     "project.open": async (p) => {
       const s = runner.get(run.parse(p).runId);
@@ -331,6 +345,7 @@ export function createProjectServices(o: ProjectServicesOptions) {
     },
     "project.merge": (p) => {
       const q = run.extend({ humanApproved: z.literal(true) }).parse(p);
+      previews.closeLook(q.runId);
       return runner.merge(q.runId);
     },
     "employees.list": async () => ({ employees: await registry.list(), settings: registry.settings() }),
