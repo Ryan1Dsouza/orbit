@@ -1,31 +1,42 @@
-import { useCallback, useEffect, useState } from "react";
-import { KEY_PAGES, ProviderKey } from "./ProviderKey";
-import { hasSetup, ToolSetup } from "./ToolSetup";
-import { errorText, words, type BrainHealth, type BrainSettings, type BrainStatus, type Employee, type KeyStatus, type TeamSettings, type WorkerCall } from "./projectTypes";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { ProviderList } from "./ProviderList";
+import { errorText, isStuck, modelTitle, stuckReason, type BrainSettings, type BrainStatus, type Employee, type KeyStatus, type ProviderFound, type TeamSettings, type WorkerCall } from "./projectTypes";
 
-const TONE: Record<string, string> = { available: "badge-ok", working: "badge-ok", unverified: "badge-warn", rate_limited: "badge-warn", cooling_down: "badge-warn", needs_paid_approval: "badge-warn", unavailable: "badge-err" };
-const STATE_LABEL: Record<string, string> = { disabled: "Off", human_assisted: "You run this" };
-const COST = { local: "on this computer", free_tier: "cloud, may have limits", paid: "may cost money" };
-
+const WHERE = { local: "Runs on this computer", free_tier: "Online, free within limits", paid: "Uses your paid plan" };
+const NAMES: Record<string, string> = { ollama: "On this computer", gemini: "Gemini", groq: "Groq", opencode: "OpenCode", antigravity: "Antigravity", "claude-code": "Claude Code", codex: "Codex", "custom-openai": "Your server" };
 /** Menu choice that opens Settings instead of choosing a model. */
 const ADD_ENDPOINT = "add-endpoint";
 /** Relay ships with these. Roles the user added can be removed again. */
 const BUILT_IN = new Set(["architect", "frontend", "backend", "database", "general", "tester", "debugger", "docs", "reviewer"]);
-
-/** Roles that write files. The reviewer is chosen separately and never writes. */
+/** Testing these would use a paid plan or a small quota, so that only happens when asked for one model. */
+const PLAN_BASED = new Set(["codex", "claude-code", "antigravity"]);
 const buildRoles = (s: TeamSettings) => s.roles.map((r) => r.id).filter((r) => r !== "reviewer");
+const profile = ({ id, label, provider, modelId, connection, enabled, roles, pinnedRoles, priority, cost, contextTokens, tools }: Employee) =>
+  ({ id, label, provider, modelId, connection, enabled, roles, pinnedRoles, priority, cost, contextTokens, tools });
 
-/** Who works for Relay, what has been observed about them, and which model plans. */
-export function EmployeesPanel({ call, inTauri, onAddEndpoint, setUp = null }: { /** A tool to connect right away. */ setUp?: string | null; call: WorkerCall; inTauri: boolean; onAddEndpoint: () => void }) {
+/** What the last look found. Kept while Relay is open, so coming back to this page is instant. */
+let lastLook: { at: number; providers: ProviderFound[] } | null = null;
+const LOOK_AGAIN_MS = 10 * 60_000;
+
+type Tested = { state: "testing" | "ok" | "bad"; text: string };
+interface Status { tone: "ok" | "bad" | "off"; text: string; canLetGo?: boolean }
+
+/** Who plans, builds and reviews, and where their models come from. */
+export function EmployeesPanel({ call, inTauri, onAddEndpoint, setUp = null, children }: {
+  /** A tool to connect right away. */ setUp?: string | null; call: WorkerCall; inTauri: boolean; onAddEndpoint: () => void; /** Shown under "More options". */ children?: ReactNode;
+}) {
   const [employees, setEmployees] = useState<Employee[] | null>(null);
   const [settings, setSettings] = useState<TeamSettings | null>(null);
   const [brain, setBrain] = useState<BrainSettings | null>(null);
   const [routes, setRoutes] = useState<{ order: string[]; status: BrainStatus | null }>({ order: [], status: null });
   const [keys, setKeys] = useState<Record<string, KeyStatus>>({});
+  const [found, setFound] = useState<ProviderFound[] | null>(lastLook?.providers ?? null);
+  const [looking, setLooking] = useState(false);
   const [newRole, setNewRole] = useState({ label: "", brief: "" });
   const [note, setNote] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [tested, setTested] = useState<Record<string, Tested>>({});
 
   const load = useCallback(async () => {
     const [team, b, k] = await Promise.all([
@@ -33,219 +44,246 @@ export function EmployeesPanel({ call, inTauri, onAddEndpoint, setUp = null }: {
       call<{ settings: BrainSettings; routes: string[]; status: BrainStatus }>("brain.get"),
       call<Record<string, KeyStatus>>("keys.status"),
     ]);
-    const rank = (e: Employee) => (e.connection === "human_assisted" ? 2 : e.enabled ? 0 : 1);
-    setEmployees([...team.employees].sort((a, b) => rank(a) - rank(b) || a.priority - b.priority || a.label.localeCompare(b.label)));
+    setEmployees(team.employees);
     setSettings(team.settings);
     setKeys(k);
     setBrain(b.settings);
     setRoutes({ order: b.routes, status: b.status });
   }, [call]);
 
-  const act = useCallback(async (name: string, work: () => Promise<string | void>) => {
-    setBusy(name);
+  const act = useCallback(async (work: () => Promise<unknown>) => {
+    setBusy(true);
     setError(null);
     setNote(null);
     try {
-      const msg = await work();
-      if (msg) setNote(msg);
+      await work();
       await load();
     } catch (err) {
       setError(errorText(err));
     } finally {
-      setBusy(null);
+      setBusy(false);
     }
   }, [load]);
-  useEffect(() => void act("load", async () => { }), [act]);
 
-  const save = (e: Employee, patch: Partial<Employee>) =>
-    act(e.id, async () => {
-      const { id, label, provider, modelId, connection, enabled, roles, pinnedRoles, priority, cost, contextTokens, tools } = { ...e, ...patch };
-      await call("employees.save", { employee: { id, label, provider, modelId, connection, enabled, roles, pinnedRoles, priority, cost, contextTokens, tools } });
-    });
-  const saveSettings = (patch: Partial<TeamSettings>) => act("settings", async () => void (await call("employees.settings", patch)));
-  const saveBrain = (next: BrainSettings) => act("brain", async () => void (await call("brain.save", { ...next })));
+  const look = useCallback(async () => {
+    setLooking(true);
+    try {
+      const r = await call<{ added: Employee[]; notes: string[]; providers: ProviderFound[] }>("employees.discover");
+      lastLook = { at: Date.now(), providers: r.providers };
+      setFound(r.providers);
+      const news = [r.added.length ? `Found ${r.added.length === 1 ? "1 new model" : `${r.added.length} new models`}. A model joins the team when you choose it.` : "", ...r.notes].filter(Boolean).join(" ");
+      if (news) setNote(news);
+      await load();
+    } catch (err) {
+      setError(`Relay could not look for models. ${errorText(err)}`);
+    } finally {
+      setLooking(false);
+    }
+  }, [call, load]);
 
-  if (!employees || !settings || !brain) return <div className="section">{error ? <div className="notice notice-err">{error}</div> : <p className="hint">Checking who is available…</p>}</div>;
-  const callable = employees.filter((e) => e.connection === "autonomous" && e.provider !== "codex" && e.provider !== "claude-code");
+  const started = useRef(false);
+  useEffect(() => {
+    if (started.current) return;
+    started.current = true;
+    void act(async () => { });
+    if (!lastLook || Date.now() - lastLook.at > LOOK_AGAIN_MS) void look();
+  }, [act, look]);
 
-  const ready = employees.filter((e) => e.connection === "autonomous" && e.enabled);
-  const pinnedTo = (roles: string[]) => ready.find((e) => roles.length > 0 && roles.every((r) => e.pinnedRoles.includes(r)));
-  /** Gives these roles to one employee, or back to Relay when id is empty. */
-  const assign = (roles: string[], id: string) => act("crew", async () => {
+  if (!employees || !settings || !brain) return <div className="section">{error ? <div className="notice notice-err" role="alert">{error}</div> : <p className="hint">Checking your team…</p>}</div>;
+
+  const provider = (id: string) => found?.find((p) => p.id === id);
+  const gone = (e: Employee) => { const p = provider(e.provider); return p?.state === "ready" && p.models !== null && !p.models.includes(e.modelId); };
+  /** Models that can be chosen now. A free one that is off turns on when it is chosen. */
+  const choices = employees.filter((e) => e.connection === "autonomous" && !gone(e) && (e.cost === "paid" ? e.enabled && settings.allowPaid : e.enabled || provider(e.provider)?.state === "ready"));
+  const on = employees.filter((e) => e.connection === "autonomous" && e.enabled && (e.cost !== "paid" || settings.allowPaid));
+  const pinnedTo = (roles: string[]) => employees.find((e) => e.enabled && roles.length > 0 && roles.every((r) => e.pinnedRoles.includes(r)));
+
+  const save = (e: Employee, patch: Partial<Employee>) => act(() => call("employees.save", { employee: profile({ ...e, ...patch }) }));
+  const saveSettings = (patch: Partial<TeamSettings>) => act(() => call("employees.settings", patch));
+  /** Gives these roles to one model, or back to Relay when id is empty. */
+  const assign = (roles: string[], id: string) => act(async () => {
+    setTested({});
     for (const e of employees.filter((x) => x.connection === "autonomous")) {
       const others = e.pinnedRoles.filter((r) => !roles.includes(r));
-      const next = e.id === id ? [...others, ...roles] : others;
-      if (next.length === e.pinnedRoles.length && next.every((r) => e.pinnedRoles.includes(r))) continue;
-      const { label, provider, modelId, connection, enabled, priority, cost, contextTokens, tools } = e;
-      await call("employees.save", { employee: { id: e.id, label, provider, modelId, connection, enabled, roles: e.id === id && e.roles.length ? [...new Set([...e.roles, ...roles])] : e.roles, pinnedRoles: next, priority, cost, contextTokens, tools } });
+      const pinnedRoles = e.id === id ? [...others, ...roles] : others;
+      const enabled = e.enabled || e.id === id;
+      if (enabled === e.enabled && pinnedRoles.length === e.pinnedRoles.length && pinnedRoles.every((r) => e.pinnedRoles.includes(r))) continue;
+      await call("employees.save", { employee: profile({ ...e, enabled, pinnedRoles, roles: e.id === id && e.roles.length ? [...new Set([...e.roles, ...roles])] : e.roles }) });
     }
   });
-  const addRole = () => act("roles", async () => {
+  const choosePlanner = (value: string) => {
+    if (value === ADD_ENDPOINT) return onAddEndpoint();
+    const cut = value.indexOf("/");
+    setTested({});
+    void act(() => call("brain.save", { ...brain, routes: [{ provider: value.slice(0, cut), modelId: value.slice(cut + 1) }] }));
+  };
+
+  const own = brain.customEndpoint;
+  const plannerRoute = brain.routes[0] ?? { provider: "ollama", modelId: "qwen3.5:4b" };
+  const plannerId = `${plannerRoute.provider}/${plannerRoute.modelId}`;
+  const planner = employees.find((e) => e.id === plannerId);
+  const builder = pinnedTo(buildRoles(settings));
+  const reviewer = pinnedTo(["reviewer"]);
+  const mixed = !builder && buildRoles(settings).some((r) => pinnedTo([r]));
+
+  const statusOf = (e: Employee | undefined): Status => {
+    if (!e) {
+      const able = on.filter((m) => !isStuck(m) && !gone(m));
+      if (on.length === 0) return { tone: "bad", text: "No model is on. Choose one here." };
+      if (able.length === 0) return { tone: "bad", text: "None of the models that are on can work now. Choose another one." };
+      return { tone: "ok", text: able.length === 1 ? `${modelTitle(able[0]!.modelId)}, the only one ${on.length > 1 ? "that can work now" : "that is on"}` : `The best of ${able.length} models that can work now` };
+    }
+    if (gone(e)) return { tone: "bad", text: `${NAMES[e.provider] ?? e.provider} no longer offers this model.`, canLetGo: true };
+    if (isStuck(e) || e.state === "needs_paid_approval") return { tone: "bad", text: `This step would stop. ${stuckReason(e)}`, canLetGo: true };
+    return { tone: "ok", text: WHERE[e.cost] };
+  };
+  /** One specialist whose model cannot work stops the project just like a missing builder. */
+  const mixedStatus = (): Status => {
+    const stuck = settings.roles.filter((r) => { const m = r.id === "reviewer" ? undefined : pinnedTo([r.id]); return m && statusOf(m).tone === "bad"; });
+    if (stuck.length) return { tone: "bad", text: `${stuck.map((r) => r.label).join(", ")} would stop: ${stuckReason(pinnedTo([stuck[0]!.id])!)}`, canLetGo: true };
+    return { tone: "ok", text: `${special} of ${buildRoles(settings).length} specialists have their own model` };
+  };
+  const plannerStatus = (): Status => {
+    if (plannerRoute.provider === "custom-openai") return { tone: "ok", text: "Your server. The local model is the backup." };
+    const p = provider(plannerRoute.provider);
+    if (p && p.state !== "ready") return { tone: "bad", text: `${p.name}: ${p.detail} Until then a backup plans.` };
+    return { tone: "ok", text: planner ? WHERE[planner.cost] : "" };
+  };
+
+  /** One tiny question to every model the team would use now. */
+  const testTeam = async () => {
+    const legs: Record<string, { provider: string; modelId: string }[]> = { plans: [plannerRoute], builds: builder ? [builder] : on, reviews: reviewer ? [reviewer] : on };
+    setTested({ plans: { state: "testing", text: "" }, builds: { state: "testing", text: "" }, reviews: { state: "testing", text: "" } });
+    const answers = new Map<string, Promise<string | null>>();
+    const ask = (m: { provider: string; modelId: string }) => {
+      const id = `${m.provider}/${m.modelId}`;
+      if (!answers.has(id)) answers.set(id, call<{ structuredOutput: boolean; problem: string | null }>("brain.test", { provider: m.provider, modelId: m.modelId, timeoutSeconds: 30 })
+        .then((r) => (r.structuredOutput ? null : `${modelTitle(m.modelId)} ${r.problem ?? "did not answer"}`), (err: unknown) => `${modelTitle(m.modelId)}: ${errorText(err)}`));
+      return answers.get(id)!;
+    };
+    await Promise.all(Object.entries(legs).map(async ([leg, models]) => {
+      const free = models.filter((m) => !PLAN_BASED.has(m.provider));
+      const problems = (await Promise.all(free.map(ask))).filter((x) => x !== null);
+      const skipped = models.length - free.length;
+      const text = free.length === 0 ? "Not tested, because a test would use your plan."
+        : problems.length === 0 ? `${free.length === 1 ? "It answered." : `All ${free.length} answered.`}${skipped ? ` ${skipped} not tested, because a test would use your plan.` : ""}`
+        : `${free.length > 1 ? `${free.length - problems.length} of ${free.length} answered. ` : ""}${problems.join(". ")}.`;
+      // Several models share this step, so it works while one of them does.
+      setTested((t) => ({ ...t, [leg]: { state: problems.length === free.length && free.length > 0 ? "bad" : "ok", text } }));
+    }));
+    await load();
+  };
+
+  const addRole = () => act(async () => {
     const id = newRole.label.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^[^a-z]+|-+$/g, "").slice(0, 28);
-    if (id.length < 2) throw new Error("Give the role a name with at least two letters.");
-    if (settings.roles.some((r) => r.id === id)) throw new Error("A role with that name already exists.");
+    if (id.length < 2) throw new Error("Give the specialist a name with at least two letters.");
+    if (settings.roles.some((r) => r.id === id)) throw new Error("A specialist with that name already exists.");
     await call("employees.settings", { roles: [...settings.roles, { id, label: newRole.label.trim(), brief: newRole.brief.trim() }] });
     setNewRole({ label: "", brief: "" });
   });
-  /** Unpins the role first, so no model stays reserved for a role that is gone. */
+  /** Frees the model first, so none stays reserved for a specialist that is gone. */
   const removeRole = async (id: string) => {
     await assign([id], "");
-    await act("roles", async () => void (await call("employees.settings", { roles: settings.roles.filter((r) => r.id !== id) })));
+    await act(() => call("employees.settings", { roles: settings.roles.filter((r) => r.id !== id) }));
   };
-  const statusLine = (e?: Employee) => e
-    ? <span className={`crew-state ${e.state === "available" || e.state === "working" ? "is-ok" : ""}`}><span className="sentence">{words(e.state)}</span>, {COST[e.cost]}</span>
-    : <span className="crew-state is-ok">{ready.length === 1 ? `${ready[0]!.label} is the only model turned on` : `Picks from ${ready.length} models by past results`}</span>;
-  const brainId = brain.routes[0] ? `${brain.routes[0].provider}/${brain.routes[0].modelId}` : "";
-  const own = brain.customEndpoint;
-  const builder = pinnedTo(buildRoles(settings));
-  const mixed = !builder && buildRoles(settings).some((r) => pinnedTo([r]));
-  const reviewer = pinnedTo(["reviewer"]);
+
+  const options = (list: Employee[], keep?: Employee) => {
+    const all = keep && !list.includes(keep) ? [keep, ...list] : list;
+    return [...new Set(all.map((e) => e.provider))].sort((a, b) => Object.keys(NAMES).indexOf(a) - Object.keys(NAMES).indexOf(b)).map((p) => (
+      <optgroup key={p} label={NAMES[p] ?? p}>{all.filter((e) => e.provider === p).map((e) => <option key={e.id} value={e.id}>{modelTitle(e.modelId)}</option>)}</optgroup>
+    ));
+  };
+  const leg = (id: string, name: string, does: string, status: Status, select: ReactNode, letGo?: () => void) => {
+    const t = tested[id];
+    const tone = t?.state === "testing" ? "testing" : t?.state === "bad" ? "bad" : status.tone;
+    return (
+      <li className={`is-${tone}`}>
+        <label htmlFor={`leg-${id}`}>{name}</label>
+        <p>{does}</p>
+        {select}
+        <div className="lineup-status" role="status">
+          <span>{t?.state === "testing" ? "Asking…" : t?.text || status.text}</span>
+          {status.canLetGo && letGo && <button type="button" className="link-btn" disabled={busy} onClick={letGo}>Let Relay choose</button>}
+        </div>
+      </li>
+    );
+  };
+  const testing = Object.values(tested).some((t) => t.state === "testing");
+  const special = settings.roles.filter((r) => r.id !== "reviewer" && pinnedTo([r.id]) && !builder).length;
+  const builders = choices.filter((e) => e.provider !== "custom-openai" || own);
 
   return (
-    <section className="section" aria-label="AI team">
+    <section aria-label="Your team" className="team">
       {error && <div className="notice notice-err" role="alert">{error}</div>}
-      {note && <div className="notice" role="status">{note}</div>}
-      <div className="crew-pick">
-        <div>
-          <label htmlFor="crew-plans">Plans</label>
-          <p>Splits your goal into tasks</p>
-          <select id="crew-plans" className="select" disabled={busy !== null} value={brainId} onChange={(ev) => {
-            if (ev.target.value === ADD_ENDPOINT) return onAddEndpoint();
-            if (own && ev.target.value === `custom-openai/${own.modelId}`) return void saveBrain({ ...brain, routes: [{ provider: "custom-openai", modelId: own.modelId }] });
-            const e = callable.find((x) => x.id === ev.target.value);
-            if (e) void saveBrain({ ...brain, routes: [{ provider: e.provider, modelId: e.modelId }] });
-          }}>
-            {own && <option value={`custom-openai/${own.modelId}`}>{`${own.modelId} (your server)`}</option>}
-            {callable.filter((e) => e.provider !== "custom-openai" && (e.enabled || e.id === brainId)).map((e) => <option key={e.id} value={e.id}>{e.label}</option>)}
-            {!own && <option value={ADD_ENDPOINT}>Qwen3 32B (add its address first)</option>}
-          </select>
-          {brain.routes[0]?.provider === "custom-openai" ? <span className="crew-state">Your endpoint, local Qwen is the backup</span> : statusLine(employees.find((e) => e.id === brainId))}
-        </div>
-        <div>
-          <label htmlFor="crew-builds">Builds</label>
-          <p>Writes the code and tests</p>
-          <select id="crew-builds" className="select" disabled={busy !== null} value={builder?.id ?? ""} onChange={(ev) => void assign(buildRoles(settings), ev.target.value)}>
-            <option value="">{mixed ? "Different per role" : "Best available"}</option>{ready.map((e) => <option key={e.id} value={e.id}>{e.label}</option>)}
-          </select>
-          {statusLine(builder)}
-        </div>
-        <div>
-          <label htmlFor="crew-reviews">Reviews</label>
-          <p>Reads the finished work, never edits it</p>
-          <select id="crew-reviews" className="select" disabled={busy !== null} value={reviewer?.id ?? ""} onChange={(ev) => void assign(["reviewer"], ev.target.value)}>
-            <option value="">Best available</option>{ready.map((e) => <option key={e.id} value={e.id}>{e.label}</option>)}
-          </select>
-          {statusLine(reviewer)}
-        </div>
-      </div>
-      <div className="crew-foot">
-        <button type="button" className="btn" disabled={busy !== null || !brain.routes[0]} onClick={() => void act("test", async () => {
-          const r = await call<{ reachable: boolean; answers: boolean; structuredOutput: boolean; latencyMs: number; detail: string }>("brain.test", { ...brain.routes[0]! });
-          return r.structuredOutput ? `It answered correctly in ${(r.latencyMs / 1000).toFixed(1)} s.` : `${r.answers ? "It answers, but not in the required format." : r.reachable ? "It is reachable but did not answer." : "It could not be reached."} ${r.detail}`;
-        })}>{busy === "test" ? "Testing…" : "Test the planner"}</button>
-        <button type="button" className="btn btn-ghost" disabled={busy !== null} onClick={() => void act("health", async () => {
-          const { routes: seen } = await call<{ routes: BrainHealth[] }>("brain.health");
-          return seen.map((r) => `${r.id}: ${words(r.state)}. ${r.detail}`).join(" ");
-        })}>{busy === "health" ? "Checking…" : "Check servers"}</button>
-        <span className="hint">Relay runs the tests itself, and nothing is merged until you approve it.</span>
+      <ol className="lineup">
+        {leg("plans", "Plans", "Turns your goal into steps", plannerStatus(),
+          <select id="leg-plans" className="select" disabled={busy} value={plannerId} onChange={(ev) => choosePlanner(ev.target.value)}>
+            {own && <option value={`custom-openai/${own.modelId}`}>{modelTitle(own.modelId)} (your server)</option>}
+            {!planner && plannerRoute.provider !== "custom-openai" && <option value={plannerId}>{modelTitle(plannerRoute.modelId)}</option>}
+            {options(choices.filter((e) => e.provider !== "custom-openai" && e.provider !== "codex" && e.provider !== "claude-code"), planner?.provider === "custom-openai" ? undefined : planner)}
+            <option value={ADD_ENDPOINT}>{own ? "Change your server…" : "Add your own server…"}</option>
+          </select>)}
+        {leg("builds", "Builds", "Writes the code and its tests", mixed ? mixedStatus() : statusOf(builder),
+          <select id="leg-builds" className="select" disabled={busy} value={builder?.id ?? ""} onChange={(ev) => void assign(buildRoles(settings), ev.target.value)}>
+            <option value="">{mixed ? "Different per specialist" : "Relay chooses"}</option>{options(builders, builder)}
+          </select>, () => void assign(buildRoles(settings), ""))}
+        {leg("reviews", "Reviews", "Reads the result, never edits it", statusOf(reviewer),
+          <select id="leg-reviews" className="select" disabled={busy} value={reviewer?.id ?? ""} onChange={(ev) => void assign(["reviewer"], ev.target.value)}>
+            <option value="">Relay chooses</option>{options(builders, reviewer)}
+          </select>, () => void assign(["reviewer"], ""))}
+      </ol>
+      <div className="lineup-foot">
+        <button type="button" className="btn" disabled={busy || testing} onClick={() => void testTeam()}>{testing ? "Testing…" : "Test my team"}</button>
+        <span className="hint">Asks each model one short question. Nothing reaches your project until you approve it.</span>
       </div>
 
-      <details className="fold" open>
-        <summary>Roles <span>{settings.roles.length} roles. The planner uses the ones a goal needs.</span></summary>
-        <ul className="role-grid">
-          {settings.roles.map((r) => (
+      <div className="team-part">
+        <div className="section-head">
+          <h2 className="section-title">Where your models come from</h2>
+          <button type="button" className="btn btn-ghost" disabled={looking} onClick={() => void look()}>{looking ? "Looking…" : "Look again"}</button>
+        </div>
+        {note && <p className="hint" role="status">{note}</p>}
+        {found
+          ? <ProviderList key={setUp ?? ""} found={found} employees={employees} keys={keys} settings={settings} inTauri={inTauri} call={call} busy={busy} openFirst={setUp} ownServer={own?.baseUrl ?? null} plannerId={plannerId}
+            onSave={save} onRemove={(e) => act(() => call("employees.remove", { id: e.id }))} onChanged={load} onLook={look}
+            onUseServer={(baseUrl, modelId) => act(async () => { await call("brain.save", { ...brain, customEndpoint: { baseUrl, modelId } }); await look(); })} />
+          : <p className="hint" role="status">{looking ? "Looking for models on this computer and for your keys. No prompt is sent." : "Press Look again to find your models."}</p>}
+      </div>
+
+      <details className="fold">
+        <summary>Specialists <span>{special ? `${special} with their own model` : "all follow Builds"}</span></summary>
+        <p className="hint">The planner gives each step to a specialist. Choose a model here only when one kind of work should differ from Builds.</p>
+        <ul className="specialists">
+          {settings.roles.filter((r) => r.id !== "reviewer").map((r) => (
             <li key={r.id}>
-              <label htmlFor={`role-${r.id}`}>{r.label}</label>
-              <p><span className="sentence">{r.brief}</span></p>
-              <div className="role-pick">
-                <select id={`role-${r.id}`} className="select" disabled={busy !== null} value={pinnedTo([r.id])?.id ?? ""} onChange={(ev) => void assign([r.id], ev.target.value)}>
-                  <option value="">Best available</option>{ready.map((e) => <option key={e.id} value={e.id}>{e.label}</option>)}
-                </select>
-                {!BUILT_IN.has(r.id) && <button type="button" className="btn btn-ghost" disabled={busy !== null} onClick={() => void removeRole(r.id)}>Remove</button>}
-              </div>
+              <label htmlFor={`role-${r.id}`}>{r.label}<small>{r.brief}</small></label>
+              <select id={`role-${r.id}`} className="select" disabled={busy} value={pinnedTo([r.id])?.id ?? ""} onChange={(ev) => void assign([r.id], ev.target.value)}>
+                <option value="">Relay chooses</option>{options(builders, pinnedTo([r.id]))}
+              </select>
+              {!BUILT_IN.has(r.id) && <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => void removeRole(r.id)}>Remove</button>}
             </li>
           ))}
         </ul>
         <form className="run-row" onSubmit={(ev) => { ev.preventDefault(); void addRole(); }}>
-          <label>New role<input className="input" maxLength={60} placeholder="Accessibility Specialist" value={newRole.label} onChange={(e) => setNewRole({ ...newRole, label: e.target.value })} /></label>
-          <label className="grow">What it does<input className="input" maxLength={200} placeholder="keyboard support, contrast and screen readers" value={newRole.brief} onChange={(e) => setNewRole({ ...newRole, brief: e.target.value })} /></label>
-          <button type="submit" className="btn" disabled={busy !== null || !newRole.label.trim() || !newRole.brief.trim() || settings.roles.length >= 20}>Add role</button>
+          <label>New specialist<input className="input" maxLength={60} placeholder="Accessibility Specialist" value={newRole.label} onChange={(e) => setNewRole({ ...newRole, label: e.target.value })} /></label>
+          <label className="grow">What it does<input className="input" maxLength={200} placeholder="Keyboard support, contrast and screen readers" value={newRole.brief} onChange={(e) => setNewRole({ ...newRole, brief: e.target.value })} /></label>
+          <button type="submit" className="btn" disabled={busy || !newRole.label.trim() || !newRole.brief.trim() || settings.roles.length >= 20}>Add</button>
         </form>
       </details>
 
-      <details className="fold" open={Boolean(setUp) || undefined}>
-        <summary>Models <span>{ready.length} on, {employees.length - ready.length} off</span></summary>
-      <div className="section-head">
-        <p className="hint">Connect a cloud model with your own API key, then turn it on to let it join the team. Cloud models may have limits or cost money.</p>
-        <button type="button" className="btn" disabled={busy !== null} onClick={() => void act("discover", async () => {
-          const r = await call<{ added: Employee[]; notes: string[] }>("employees.discover");
-          return `${r.added.length ? `Added ${r.added.map((a) => a.modelId).join(", ")}, turned off and unproven.` : "No new models found."} ${r.notes.join(" ")}`;
-        })}>{busy === "discover" ? "Looking…" : "Find models"}</button>
-      </div>
-
-      <div className="run-row">
-        <label>Employees working at once <input className="input run-num" type="number" min={1} max={4} value={settings.maxWorkers} onChange={(e) => void saveSettings({ maxWorkers: Number(e.target.value) })} /></label>
-        <label>Replacements per task <input className="input run-num" type="number" min={0} max={4} value={settings.maxReplacements} onChange={(e) => void saveSettings({ maxReplacements: Number(e.target.value) })} /></label>
-        <label><input type="checkbox" checked={settings.allowPaid} onChange={(e) => void saveSettings({ allowPaid: e.target.checked })} /> Allow employees that may cost money</label>
-      </div>
-
-      <ul className="run-tasks">
-        {employees.map((e) => (
-          <li key={e.id}>
-            <div className="run-row">
-              <label><input type="checkbox" checked={e.enabled} disabled={busy !== null || e.connection === "human_assisted"} onChange={(ev) => void save(e, { enabled: ev.target.checked })} /> <strong>{e.label}</strong></label>
-              <span className={`badge ${TONE[e.state] ?? ""}`}>{e.state === "available" && keys[e.provider]?.verified ? "Connected" : e.state === "unavailable" && KEY_PAGES[e.provider] && !keys[e.provider]?.configured ? "Not connected" : STATE_LABEL[e.state] ?? words(e.state)}</span>
-              <span className="hint">{e.modelId}, {COST[e.cost]}</span>
-            </div>
-            <div className="hint">
-              {e.record.passed + e.record.failed === 0 ? "No results yet, so its ability is unknown." : `${e.record.passed} passed, ${e.record.failed} failed Relay's checks.`}
-              {e.record.averageLatencyMs !== null && ` About ${Math.round(e.record.averageLatencyMs / 1000)} s per accepted task.`}
-              {e.record.recentFailures[0] && ` Last failure: ${words(e.record.recentFailures[0].kind)}.`}
-              {e.currentTask && ` Working on ${e.currentTask}.`} {e.state !== "disabled" && e.detail}
-            </div>
-            {KEY_PAGES[e.provider] && keys[e.provider] && (
-              <ProviderKey provider={e.provider} status={keys[e.provider]!} inTauri={inTauri} call={call} onChanged={async (connected) => {
-                if (connected && !e.enabled) await save(e, { enabled: true });
-                else await load();
-              }} />
-            )}
-            {hasSetup(e) && <ToolSetup employee={e} startOpen={setUp === e.provider} allowPaid={settings.allowPaid} inTauri={inTauri} call={call} onTurnOn={() => save(e, { enabled: true })} joined={employees.some((x) => x.provider === "antigravity" && x.connection === "autonomous" && x.enabled)} onJoined={async () => { await load(); }} />}
-            {e.connection === "autonomous" && (
-              <details>
-                <summary>Roles and options</summary>
-                <div className="run-row">
-                  <label>Only this role
-                    <select className="select" value={e.roles[0] ?? ""} onChange={(ev) => void save(e, { roles: ev.target.value ? [ev.target.value] : [] })}>
-                      <option value="">Any role</option>{settings.roles.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
-                    </select></label>
-                  <label>Pinned to
-                    <select className="select" value={e.pinnedRoles[0] ?? ""} onChange={(ev) => void save(e, { pinnedRoles: ev.target.value ? [ev.target.value] : [] })}>
-                      <option value="">Nothing</option>{settings.roles.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
-                    </select></label>
-                  <label>Priority <input className="input run-num" type="number" min={1} max={99} value={e.priority} onChange={(ev) => void save(e, { priority: Number(ev.target.value) || 1 })} /></label>
-                  <button type="button" className="btn" disabled={busy !== null || !e.enabled} onClick={() => {
-                    if (e.cost !== "local" && !window.confirm(`${e.label} runs outside this computer. This sends two small coding exercises to it and may use quota or money. Continue?`)) return;
-                    void act(e.id, async () => {
-                      const r = await call<{ results: { passed: boolean }[] }>("employees.benchmark", { id: e.id, authorized: e.cost !== "local" });
-                      return `${e.label} passed ${r.results.filter((x) => x.passed).length} of ${r.results.length} exercises.`;
-                    });
-                  }}>{busy === e.id ? "Working…" : "Test with two small exercises"}</button>
-                  <button type="button" className="btn btn-ghost" disabled={busy !== null} onClick={() => void act(e.id, async () => void (await call("employees.remove", { id: e.id })))}>Remove</button>
-                </div>
-              </details>
-            )}
-          </li>
-        ))}
-      </ul>
-      </details>
-
       <details className="fold">
-        <summary>Planner history <span>which model answered, and how fast</span></summary>
-      <p className="hint">Tried in this order: {routes.order.join(", then ")}. {routes.status?.active ? `Last answer came from ${routes.status.active}${routes.status.activeModel ? ` (the server calls it ${routes.status.activeModel})` : ""}.` : "None has answered since Relay started."}</p>
-      {routes.status?.routes.filter((r) => r.answers || r.failures).map((r) => (
-        <p key={r.id} className="hint">{r.id}: {r.answers} answers{r.averageLatencyMs !== null && `, ${(r.averageLatencyMs / 1000).toFixed(1)} s on average`}, {r.failures} failures{r.coolingDown && ", resting before the next try"}.{r.lastError && ` Last problem: ${r.lastError}`}</p>
-      ))}
-      <button type="button" className="btn" onClick={onAddEndpoint}>{own ? "Change the 32B server" : "Connect a bigger planner"}</button>
+        <summary>More options <span>limits, quick changes and planner history</span></summary>
+        <div className="team-options">
+          <label>Steps built at the same time<select className="select" disabled={busy} value={settings.maxWorkers} onChange={(e) => void saveSettings({ maxWorkers: Number(e.target.value) })}>{[1, 2, 3, 4].map((n) => <option key={n}>{n}</option>)}</select></label>
+          <label>Other models to try when one fails<select className="select" disabled={busy} value={settings.maxReplacements} onChange={(e) => void saveSettings({ maxReplacements: Number(e.target.value) })}>{[0, 1, 2, 3, 4].map((n) => <option key={n}>{n}</option>)}</select></label>
+          <label>Allow models that use a paid plan<input type="checkbox" role="switch" disabled={busy} checked={settings.allowPaid} onChange={(e) => void saveSettings({ allowPaid: e.target.checked })} /></label>
+        </div>
+        {children}
+        <h3>Planner history</h3>
+        <p className="hint">When the planner is busy, Relay tries {routes.order.map((id) => modelTitle(id)).join(", then ")}.</p>
+        {routes.status?.routes.filter((r) => r.answers || r.failures).map((r) => (
+          <p key={r.id} className="hint">{modelTitle(r.id)}: {r.answers} answers{r.averageLatencyMs !== null && `, ${(r.averageLatencyMs / 1000).toFixed(1)} s on average`}, {r.failures} failures{r.coolingDown && ", resting before the next try"}.{r.lastError && ` Last problem: ${r.lastError}`}</p>
+        ))}
       </details>
     </section>
   );

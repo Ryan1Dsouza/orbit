@@ -12,7 +12,7 @@ const MCP: Record<string, { name: string; entry: string; reload: string; use: st
   "claude-desktop": { name: "Claude Desktop", entry: "relay-reviewer", reload: "Quit Claude Desktop fully, then open it again.", use: "When your team has finished, press Ask Claude on the result." },
   antigravity: { name: "Antigravity", entry: "relay-ide", reload: "In the agent panel, open MCP Servers and press Refresh.", use: "Type a goal on the Tasks page and send it to Antigravity from there." },
 };
-export const hasSetup = (e: Employee) => e.provider in CLI || (e.provider in MCP && e.connection === "human_assisted") || e.provider === "opencode";
+export const hasSetup = (e: Employee) => e.provider in CLI || (e.provider in MCP && e.connection === "human_assisted");
 
 function Copy({ text, label = "Copy" }: { text: string; label?: string }) {
   const [done, setDone] = useState(false);
@@ -60,7 +60,7 @@ function AgyConnect({ call, inTauri, joined, onJoined }: { call: WorkerCall; inT
           : <p>Install Antigravity's command-line tool from <code>antigravity.google/docs/getting-started</code>, then check again.</p>)
         : !s.signedIn ? <><p>Installed. Sign in with the Google account whose plan you want to use.</p><button type="button" className="btn btn-primary" disabled={busy} onClick={() => void start("agy.login")}>Sign in with Google</button></>
         : <p>Connected{s.account ? <> as <strong>{s.account}</strong></> : ""}. {names.length ? `Models: ${names.join(", ")}.` : "Its models could not be listed."} Work uses this account's plan.</p>}
-      {s?.signedIn && names.length > 0 && !running && (joined ? <p>They are on your team: the first builds pages, the next also tests, reviews and fixes code that others could not. Change that under each model's "Roles and options".</p>
+      {s?.signedIn && names.length > 0 && !running && (joined ? <p>They are on your team: the first builds pages, the next also tests, reviews and fixes code that others could not. You can choose others at the top of this page.</p>
         : <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void start("agy.join")}>Add to my team</button>)}
       {s?.step.state === "failed" && <div className="notice notice-warn" role="alert">{s.step.detail}</div>}
       {error && <div className="notice notice-warn" role="alert">{error}</div>}
@@ -70,13 +70,14 @@ function AgyConnect({ call, inTauri, joined, onJoined }: { call: WorkerCall; inT
 }
 
 /** Explains how to connect a model that has no API key, and turns it on. */
-export function ToolSetup({ employee: e, allowPaid, inTauri, call, onTurnOn, joined, onJoined, startOpen = false }: {
+export function ToolSetup({ employee: e, allowPaid, inTauri, call, onTurnOn, joined, onJoined, startOpen = false, waiting = false }: {
   employee: Employee; allowPaid: boolean; inTauri: boolean; call: WorkerCall; onTurnOn: () => Promise<void>;
   /** Antigravity only: whether its models are already employees. */
   joined: boolean; onJoined: () => Promise<void>;
   startOpen?: boolean;
+  /** The list still says that something is missing, so it is refreshed once the tool is ready. */
+  waiting?: boolean;
 }) {
-  const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -97,7 +98,12 @@ export function ToolSetup({ employee: e, allowPaid, inTauri, call, onTurnOn, joi
     }
   };
   const check = () => act(async () => {
-    if (tool) return setCli((await call<Record<string, CliStatus>>("employees.cliStatus"))[e.provider] ?? null);
+    if (tool) {
+      const now = (await call<Record<string, CliStatus>>("employees.cliStatus"))[e.provider] ?? null;
+      setCli(now);
+      if (waiting && now?.signedIn) await onJoined();
+      return;
+    }
     if (!app) return;
     const seen = e.provider === "claude-desktop"
       ? (await call<{ claudeDesktopMcp: ClaudeDesktopMcpStatus }>("ide.agents")).claudeDesktopMcp.configPreview
@@ -107,29 +113,16 @@ export function ToolSetup({ employee: e, allowPaid, inTauri, call, onTurnOn, joi
     const entry = (JSON.parse(seen.mergedConfigPreviewJson) as { mcpServers: Record<string, unknown> }).mcpServers[app.entry];
     setMcp({ path: "configPath" in seen ? seen.configPath : seen.globalConfigPath, added: seen.configuredInFile, entry: `"${app.entry}": ${JSON.stringify(entry, null, 2)}` });
   });
-  const toggle = () => {
-    if (!open) void check();
-    setOpen(!open);
-  };
+  useEffect(() => { void check(); }, []);
   // Another page sent the user here to connect this app.
-  useEffect(() => {
-    if (!startOpen) return;
-    setOpen(true);
-    void check();
-    box.current?.scrollIntoView({ block: "center" });
-  }, [startOpen]);
+  useEffect(() => { if (startOpen) box.current?.scrollIntoView({ block: "center" }); }, [startOpen]);
   const problem = error && <div className="notice notice-warn" role="alert">{error}</div>;
 
-  if (e.provider === "opencode") {
-    return e.enabled ? null : <div><button type="button" className="btn" disabled={busy} onClick={() => void act(onTurnOn)}>Turn on</button>{problem}</div>;
-  }
   if (tool) {
     const on = e.enabled && allowPaid;
     return (
-      <div>
-        <button type="button" className={on ? "btn" : "btn btn-primary"} aria-expanded={open} onClick={toggle}>{on ? "Connection" : `Connect ${tool.name}`}</button>
-        {open && (
-          <div className="notice">
+      <div ref={box}>
+          <div>
             <ol>
               <li>{cli?.installed ? `${tool.name} is installed.` : cli ? <>Install it. Run this in a terminal: <Command text={tool.install} /></> : error ? "Relay could not check this tool." : "Checking…"}</li>
               {cli?.installed && <li>{cli.signedIn ? "You are signed in." : <>Sign in with your {tool.account} account. Run this in a terminal: <Command text={tool.signIn} /></>}</li>}
@@ -147,16 +140,13 @@ export function ToolSetup({ employee: e, allowPaid, inTauri, call, onTurnOn, joi
             <p className="hint">You sign in to {tool.name} itself. Relay never sees your password.</p>
             {problem}
           </div>
-        )}
       </div>
     );
   }
   if (!app) return null;
   return (
     <div ref={box}>
-      <button type="button" className="btn" aria-expanded={open} onClick={toggle}>Set up {app.name}</button>
-      {open && (
-        <div className="notice">
+        <div>
           {e.provider === "antigravity" && <><AgyConnect call={call} inTauri={inTauri} joined={joined} onJoined={onJoined} /><strong>Or use the Antigravity editor</strong></>}
           {mcp ? (mcp.added
             ? <p>Relay is already in {app.name}'s settings. {app.use}</p>
@@ -169,7 +159,6 @@ export function ToolSetup({ employee: e, allowPaid, inTauri, call, onTurnOn, joi
           {problem}
           <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => void check()}>{busy ? "Checking…" : "Check again"}</button>
         </div>
-      )}
     </div>
   );
 }

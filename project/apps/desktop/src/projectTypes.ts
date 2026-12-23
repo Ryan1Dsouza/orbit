@@ -124,6 +124,15 @@ export interface Employee {
   };
 }
 
+/** Something Relay can work with, and what is still missing. */
+export interface ProviderFound {
+  id: string;
+  name: string;
+  state: "ready" | "needs_key" | "needs_sign_in" | "not_running" | "not_found" | "problem";
+  detail: string;
+  models: string[] | null;
+}
+
 export interface KeyStatus { configured: boolean; source: "stored" | "process_env" | "project_dotenv" | "missing"; /** The provider accepted this exact key. */ verified: boolean }
 
 export interface TeamSettings {
@@ -162,3 +171,20 @@ export type WorkerCall = <T>(method: string, params?: Record<string, unknown>) =
 export const isWorking = (s?: RunStatus) => s === "planning" || s === "running";
 export const words = (s: string) => s.replace(/_/g, " ").toLowerCase();
 export const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+const STUCK = ["unavailable", "rate_limited", "cooling_down"];
+/** Turned on, but it cannot take work at the moment. */
+export const isStuck = (e: Employee) => e.enabled && STUCK.includes(e.state);
+/** Why it cannot work, without the provider's own error codes and adverts. */
+export function stuckReason(e: Employee): string {
+  const next = /Next try in [^.]+\./.exec(e.detail)?.[0] ?? "";
+  return /limit|quota/i.test(e.detail) ? `Its usage limit is reached. ${next}`.trim() : e.detail.replace(/^\[[^\]]*\]\s*/, "");
+}
+
+/** "opencode/deepseek-v4.1-flash-free" becomes "Deepseek V4.1 Flash". */
+export function modelTitle(modelId: string): string {
+  if (modelId === "sonnet") return "Claude Sonnet";
+  if (modelId === "codex-exec") return "Codex";
+  return modelId.split("/").at(-1)!.replace(/-free$/, "").split(/[-:]/)
+    .map((w) => (/^(gpt|oss|vl)$/i.test(w) || /^\d+(\.\d+)?[bk]$/i.test(w) ? w.toUpperCase() : w.charAt(0).toUpperCase() + w.slice(1))).join(" ");
+}

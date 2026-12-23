@@ -288,7 +288,6 @@ export function App() {
     }>
   >([]);
   const [availabilityBusy, setAvailabilityBusy] = useState<string | null>(null);
-  const [availabilityNote, setAvailabilityNote] = useState<string | null>(null);
   const [newProjectModal, setNewProjectModal] = useState(false);
   const [newProjectName, setNewProjectName] = useState("relay-demo-app");
   const [newProjectParentPath, setNewProjectParentPath] = useState("");
@@ -1748,58 +1747,6 @@ export function App() {
     }
   }, [inTauri, activeRunId]);
 
-  const handleCheckOpenCodeAvailability = useCallback(async () => {
-    if (!inTauri || availabilityBusy) return;
-    setAvailabilityBusy("opencode");
-    setAvailabilityNote(null);
-    try {
-      const res = await workerCall<{
-        status: string;
-        remainingMs: number;
-        cooldownScope: string | null;
-        message: string;
-      }>("opencode.checkAvailability", {
-        modelId: "opencode/deepseek-v4.1-flash-free",
-        timeoutMs: 25_000,
-      });
-      if (!mountedRef.current) return;
-      setAvailabilityNote(res.message);
-      await refreshEnvironment();
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setAvailabilityNote(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (mountedRef.current) setAvailabilityBusy(null);
-    }
-  }, [inTauri, availabilityBusy, refreshEnvironment]);
-
-  const handleCheckGroqModels = useCallback(async () => {
-    if (!inTauri || availabilityBusy) return;
-    setAvailabilityBusy("groq");
-    setAvailabilityNote(null);
-    try {
-      const res = await workerCall<{
-        ok: boolean;
-        status: number;
-        modelCount: number;
-        hasTargetModel: boolean;
-        error: string | null;
-      }>("groq.checkModels", {});
-      if (!mountedRef.current) return;
-      setAvailabilityNote(
-        res.ok
-          ? `Groq GET /models 200 (${res.modelCount} model(s), openai/gpt-oss-120b=${res.hasTargetModel}). List access does NOT verify generation.`
-          : `Groq models check failed (${res.status || "network"}): ${res.error ?? "error"}`,
-      );
-      await refreshEnvironment();
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setAvailabilityNote(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (mountedRef.current) setAvailabilityBusy(null);
-    }
-  }, [inTauri, availabilityBusy, refreshEnvironment]);
-
   /** Hands the goal to the Brain. Planning runs in the background and the run panel follows it. */
   const handleBuildWithTeam = useCallback(async () => {
     if (!inTauri || !activeProject || !goal.trim() || activeRunId || teamRunBusy) return;
@@ -2980,371 +2927,34 @@ export function App() {
                 <div className="page-intro">
                   <h1>Your team</h1>
                   <p>
-                    Choose who plans, who builds and who reviews. Everything works with the local model alone.
+                    Work passes from one to the next. Choose a model for each, or let Relay choose.
                   </p>
                 </div>
 
                 {connected
-                  ? <EmployeesPanel key={teamVersion} setUp={setUpTool} call={workerCall} inTauri={inTauri} onAddEndpoint={() => setSettingsOpen(true)} />
-                  : <div className="notice notice-inline"><span>{scan.note ? `Relay's helper did not answer. ${scan.note}` : "Connecting to Relay's helper…"}</span>{scan.note && <button type="button" className="btn" onClick={() => void refreshEnvironment()}>Try again</button>}</div>}
-
-                <div className="section">
-                  <div className="section-head">
-                    <h2 className="section-title">Editors on this computer</h2>
-                    <button type="button" className="btn" onClick={() => void rescanTools()} disabled={scan.busy}>
-                      {scan.busy ? "Scanning…" : "Rescan"}
-                    </button>
-                  </div>
-                  <div className="ide-strip">
-                    {ideProfiles.map((ide) => (
-                      <button
-                        key={ide.ideId}
-                        type="button"
-                        className={`ide-pill ${selectedIdeId === ide.ideId ? "ide-pill-active" : ""}`}
-                        onClick={() => setSelectedIdeId(ide.ideId)}
-                      >
-                        <span className={`dot ${ide.running ? "dot-green" : ide.installed ? "dot-amber" : ""}`} />
-                        <span>{ide.ideLabel}</span>
-                        <span style={{ fontSize: 11.5, opacity: 0.7 }}>
-                          {ide.running ? "open" : ide.installed ? "installed" : "not found"}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                  {scan.note && <p className="hint" role="status">{scan.note}</p>}
-                  {activeIdeProfile && (
-                    <p className="hint">{!activeIdeProfile.installed ? `${activeIdeProfile.ideLabel} was not found on this computer.` : activeIdeProfile.ideId.startsWith("antigravity") ? <>Its agent can write code for Relay. <button type="button" className="link-btn" onClick={() => openSetup("antigravity")}>Connect it</button></> : activeIdeProfile.setupNote}</p>
-                  )}
-                </div>
-
-                <details className="fold fold-page">
-                <summary>Quick changes, Claude Desktop and command-line tools <span>optional</span></summary>
-
-                <div className="section">
-                  <h2 className="section-title">Models for quick single changes</h2>
-                  <div className="card-list">
-                    <div className="roster-row">
-                      <div>
-                        <div className="role-name">Brain (Planner)</div>
-                        <div className="role-desc">Plans the change. Add a 32B model in Settings.</div>
-                      </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <label className="hint" style={{ display: "flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
-                          <input
-                            type="checkbox"
-                            checked={Boolean(teamConfig.manager.pinned)}
-                            onChange={(e) => setTeamConfig((prev) => ({ ...prev, manager: { ...prev.manager, pinned: e.target.checked } }))}
-                          />
-                          Pin
-                        </label>
+                  ? <EmployeesPanel key={teamVersion} setUp={setUpTool} call={workerCall} inTauri={inTauri} onAddEndpoint={() => setSettingsOpen(true)}>
+                    <h3>Models for "Quick single change"</h3>
+                    <div className="team-options">
+                      <label>Plans<small>Decides what to change</small>
                         <select className="select" value={targetValue(teamConfig.manager.primary)} onChange={(e) => updateRolePrimary("manager", e.target.value)}>
                           {directModelOptions.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-                        </select>
-                      </div>
-                    </div>
-
-                    <div className="roster-row">
-                      <div>
-                        <div className="role-name">Builder</div>
-                        <div className="role-desc">Writes the code</div>
-                      </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <label className="hint" style={{ display: "flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
-                          <input
-                            type="checkbox"
-                            checked={Boolean(teamConfig.builder.pinned)}
-                            onChange={(e) => setTeamConfig((prev) => ({ ...prev, builder: { ...prev.builder, pinned: e.target.checked } }))}
-                          />
-                          Pin
-                        </label>
-                        <select
-                          className="select"
-                          value={assistedBuilderLabel ? builderSelectOptions.find((o) => o.label.startsWith(assistedBuilderLabel))?.value ?? targetValue(teamConfig.builder.primary) : targetValue(teamConfig.builder.primary)}
-                          onChange={(e) => updateRolePrimary("builder", e.target.value)}
-                        >
+                        </select></label>
+                      <label>Builds<small>Writes the change</small>
+                        <select className="select" value={assistedBuilderLabel ? builderSelectOptions.find((o) => o.label.startsWith(assistedBuilderLabel))?.value ?? targetValue(teamConfig.builder.primary) : targetValue(teamConfig.builder.primary)} onChange={(e) => updateRolePrimary("builder", e.target.value)}>
                           {builderSelectOptions.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-                        </select>
-                      </div>
-                    </div>
-
-                    <div className="roster-row">
-                      <div>
-                        <div className="role-name">Reviewer</div>
-                        <div className="role-desc">Reads the result. The tests still run.</div>
-                      </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <label className="hint" style={{ display: "flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
-                          <input
-                            type="checkbox"
-                            checked={Boolean(teamConfig.reviewer.pinned)}
-                            onChange={(e) => setTeamConfig((prev) => ({ ...prev, reviewer: { ...prev.reviewer, pinned: e.target.checked } }))}
-                          />
-                          Pin
-                        </label>
+                        </select></label>
+                      <label>Reviews<small>Reads it. The tests still run</small>
                         <select className="select" value={targetValue(teamConfig.reviewer.primary)} onChange={(e) => updateRolePrimary("reviewer", e.target.value)}>
                           {directModelOptions.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
-                        </select>
-                      </div>
-                    </div>
-
-                    <div className="roster-row">
-                      <div>
-                        <div className="role-name">Runtime Supervisor</div>
-                        <div className="role-desc">Timeouts, crashes, checkpoints, quotas &amp; safe failover</div>
-                      </div>
-                      <span className="hint" style={{ color: "var(--accent)", fontWeight: 600 }}>
-                        Deterministic host (always on — survives Brain failure)
-                      </span>
-                    </div>
-                  </div>
-
-                  {activeIdeProfile && (
-                    <div className="card-list" style={{ marginTop: 4 }}>
-                      {activeIdeProfile.agents.map((a) => (
-                        <div key={a.id} className="kv-row" style={{ padding: "10px 0" }}>
-                          <div>
-                            <div className="kv-key">{a.label}</div>
-                            <div className="role-desc">{a.availabilityReason}</div>
-                          </div>
-                          <span className={`badge ${a.dispatchMode === "direct_automated" ? "badge-ok" : a.dispatchMode === "client_initiated_mcp" ? "badge-warn" : ""}`}>
-                            {a.dispatchMode === "direct_automated" ? "Direct" : a.dispatchMode === "client_initiated_mcp" ? "Client MCP" : a.dispatchMode === "assisted_handoff" ? "Assisted" : "Unavailable"}
-                          </span>
-                        </div>
+                        </select></label>
+                      {(["codex", "claude-code"] as const).filter((id) => [teamConfig.manager, teamConfig.builder, teamConfig.reviewer].some((r) => r.primary.provider === id)).map((id) => (
+                        <label key={id}>Let {id === "codex" ? "Codex" : "Claude Code"} work on quick changes<small>Uses your paid plan. Ends when Relay closes</small>
+                          <input type="checkbox" role="switch" checked={authorizedCliProviders[id]} onChange={(e) => setAuthorizedCliProviders((prev) => ({ ...prev, [id]: e.target.checked }))} /></label>
                       ))}
                     </div>
-                  )}
-                </div>
+                  </EmployeesPanel>
+                  : <div className="notice notice-inline"><span>{scan.note ? `Relay's helper did not answer. ${scan.note}` : "Connecting to Relay's helper…"}</span>{scan.note && <button type="button" className="btn" onClick={() => void refreshEnvironment()}>Try again</button>}</div>}
 
-                {/* Claude Desktop & Antigravity IDE MCP — side-by-side grid */}
-                <div className="section">
-                  <h2 className="section-title">Connections through MCP</h2>
-                  <div className="team-grid">
-                    <div className="mcp-card">
-                    <div className="diff-head">
-                      <div>
-                        <strong>Claude Desktop · Client-initiated MCP</strong>
-                        <div className="role-desc">
-                          No Claude Code required. Global config is never modified automatically.
-                        </div>
-                      </div>
-                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                        <span className={`badge ${claudeMcp?.installed ? "badge-ok" : ""}`}>
-                          {claudeMcp?.installed ? "Installed" : "Not installed"}
-                        </span>
-                        <span className={`badge ${claudeMcp?.configured ? "badge-ok" : "badge-warn"}`}>
-                          {claudeMcp?.configured ? "Configured" : "Not configured"}
-                        </span>
-                        <span className={`badge ${claudeMcp?.connected ? "badge-ok" : ""}`}>
-                          {claudeMcp?.connected ? "Client-reported Claude (unverified)" : "No Claude client seen"}
-                        </span>
-                        <span className={`badge ${claudeMcp?.reviewCompleted ? "badge-ok" : ""}`}>
-                          {claudeMcp?.reviewCompleted ? `Self-reported Claude review (${claudeMcp.claudeReviewCount}, unverified)` : "No self-reported Claude review yet"}
-                        </span>
-                        {claudeMcp?.genericMcpConnected && (
-                          <span className="badge badge-warn">Generic MCP client seen (unverified)</span>
-                        )}
-                      </div>
-                    </div>
-
-                    {claudeMcp?.lastSeenAt && (
-                      <div className="hint">
-                        Last observed MCP call: <strong>{claudeMcp.lastToolName ?? "initialize"}</strong> (self-reported, unverified: {claudeMcp.lastClientName ?? "unknown"}) at {formatClock(claudeMcp.lastSeenAt)}.
-                        {claudeMcp.genericReviewCount ? ` · ${claudeMcp.genericReviewCount} generic/unverified review(s) recorded separately.` : ""}
-                      </div>
-                    )}
-
-                    {claudeMcp?.configPreview && (
-                      <div className="hint" style={{ fontSize: 12 }}>
-                        Install kind: <strong>{claudeMcp.configPreview.installKind.toUpperCase()}</strong> · Config: <span className="mono">{claudeMcp.configPreview.configPath ?? "unknown"}</span>
-                      </div>
-                    )}
-
-                    {claudeMcp && (
-                      <>
-                        <ol style={{ margin: 0, paddingLeft: 18, fontSize: 13, color: "var(--text-secondary)" }}>
-                          {claudeMcp.setupSteps.map((s, i) => <li key={i}>{s}</li>)}
-                        </ol>
-                        <pre className="mono-block">{claudeMcp.configSnippetJson}</pre>
-                        <div>
-                          <button
-                            type="button"
-                            className="btn"
-                            onClick={() => handleCopy("claude-mcp", claudeMcp.configSnippetJson)}
-                          >
-                            {copiedKey === "claude-mcp" ? "Copied config preview" : "Copy least-privilege reviewer config"}
-                          </button>
-                        </div>
-                      </>
-                    )}
-                  </div>
-                    {agyConfigPreview && (
-                      <div className="mcp-card">
-                      <div className="diff-head" style={{ flexWrap: "wrap", gap: 6 }}>
-                        <div>
-                          <strong>Antigravity IDE · Client-initiated MCP (`--mode=ide-scoped`)</strong>
-                          <div className="role-desc">
-                            {acpStatus?.reason ?? "IDE launcher is NOT `agy` ACP CLI. Use scoped local MCP until `agy` is installed."}
-                          </div>
-                        </div>
-                        <div style={{ display: "flex", gap: 6 }}>
-                          <span className={`badge ${acpStatus?.status === "available" ? "badge-ok" : "badge-warn"}`}>
-                            {acpStatus?.status === "available" ? "ACP available" : "ACP unavailable (client MCP)"}
-                          </span>
-                          <span className={`badge ${agyConfigPreview.configuredInFile ? "badge-ok" : ""}`}>
-                            {agyConfigPreview.configuredInFile ? "Configured" : "Not configured"}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="hint" style={{ fontSize: 12 }}>
-                        Global: <span className="mono">{agyConfigPreview.globalConfigPath ?? "unknown"}</span>
-                        {agyConfigPreview.workspaceConfigPath ? ` · Workspace: ${agyConfigPreview.workspaceConfigPath}` : ""}
-                      </div>
-                      <pre className="mono-block">{agyConfigPreview.mergedConfigPreviewJson}</pre>
-                      <div>
-                        <button type="button" className="btn" onClick={() => handleCopy("agy-mcp", agyConfigPreview.mergedConfigPreviewJson)}>
-                          {copiedKey === "agy-mcp" ? "Copied Antigravity MCP preview" : "Copy Antigravity MCP config preview"}
-                        </button>
-                      </div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-                {/* Terminal & MCP Adapters Matrix */}
-                {extCliItems.length > 0 && (
-                  <div className="section">
-                    <div className="diff-head" style={{ flexWrap: "wrap", gap: 6 }}>
-                      <h2 className="section-title" style={{ margin: 0 }}>External CLI roles (per-run opt-in, default OFF)</h2>
-                      <span className="hint">Installing a CLI never grants consent. Potential subscription/API spend.</span>
-                    </div>
-                    <div className="card-list">
-                      {extCliItems.map((c) => {
-                        const isAuthProvider = c.id === "codex" || c.id === "claude-code";
-                        const optedIn = isAuthProvider ? authorizedCliProviders[c.id as "codex" | "claude-code"] : false;
-                        return (
-                          <div key={c.id} className="kv-row" style={{ padding: "8px 0" }}>
-                            <div style={{ paddingRight: 10 }}>
-                              <div className="kv-key">{c.id}</div>
-                              <div className="role-desc mono" style={{ fontSize: 11.5 }}>
-                                {c.detected
-                                  ? `${c.shimPath ?? "?"} (${c.resolvedVia}) → ${c.resolvedCommand ?? "unresolved"} [${c.resolutionKind}]`
-                                  : "Not found on PATH"}
-                              </div>
-                              {isAuthProvider && c.detected && (
-                                <label className="hint" style={{ display: "inline-flex", alignItems: "center", gap: 5, marginTop: 4, cursor: "pointer" }}>
-                                  <input
-                                    type="checkbox"
-                                    checked={optedIn}
-                                    onChange={(e) =>
-                                      setAuthorizedCliProviders((prev) => ({
-                                        ...prev,
-                                        [c.id]: e.target.checked,
-                                      }))
-                                    }
-                                  />
-                                  Authorize {c.id} for this run (may consume subscription/API quota)
-                                </label>
-                              )}
-                            </div>
-                            <span
-                              className={`badge ${
-                                c.opencodeCooldown
-                                  ? "badge-err"
-                                  : !c.detected
-                                    ? ""
-                                    : isAuthProvider && !optedIn
-                                      ? "badge-warn"
-                                      : "badge-ok"
-                              }`}
-                            >
-                              {c.opencodeCooldown
-                                ? "cooldown"
-                                : !c.detected
-                                  ? "missing"
-                                  : isAuthProvider && !optedIn
-                                    ? "fail-closed"
-                                    : isAuthProvider
-                                      ? "opted-in (spend risk)"
-                                      : c.opencodeState ?? "unverified"}
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-
-                <div className="section">
-                  <div className="diff-head" style={{ flexWrap: "wrap", gap: 6 }}>
-                    <h2 className="section-title" style={{ margin: 0 }}>Connection status</h2>
-                    <button type="button" className="btn btn-ghost" onClick={() => void refreshEnvironment()} disabled={!connected}>
-                      Refresh discovery
-                    </button>
-                  </div>
-                  {availabilityNote && (
-                    <div className="notice notice-warn" style={{ marginTop: 6, fontSize: 12.5 }}>{availabilityNote}</div>
-                  )}
-                  <div className="card-list">
-                    {adaptersMatrix.map((a) => {
-                      const waitMin =
-                        a.cooldownUntilMs && a.cooldownUntilMs > Date.now()
-                          ? Math.max(1, Math.ceil((a.cooldownUntilMs - Date.now()) / 60_000))
-                          : null;
-                      return (
-                        <div key={a.id} className="kv-row" style={{ padding: "10px 0", alignItems: "flex-start" }}>
-                          <div style={{ paddingRight: 12 }}>
-                            <div className="kv-key">{a.label}</div>
-                            <div className="role-desc">{a.reason}</div>
-                            <div className="hint" style={{ fontSize: 11.5, marginTop: 2 }}>
-                              {a.installed !== undefined ? `installed=${a.installed ? "yes" : "no"}` : ""}
-                              {a.configured !== undefined ? ` · configured=${a.configured ? "yes" : "no"}` : ""}
-                              {a.listAccessOk !== null && a.listAccessOk !== undefined ? ` · list=${a.listAccessOk ? "200" : "fail"}` : ""}
-                              {a.generationVerified !== undefined ? ` · live=${a.generationVerified ? "verified" : "unverified"}` : ""}
-                              {waitMin !== null ? ` · cooldown=~${waitMin}m (${a.cooldownScope ?? "rate_limit"})` : ""}
-                              {a.lastLiveSuccessAt ? ` · last live: ${formatClock(a.lastLiveSuccessAt)}` : ""}
-                            </div>
-                          </div>
-                          <div style={{ display: "flex", gap: 6, alignItems: "center", flexShrink: 0 }}>
-                            {a.id === "opencode" && (
-                              <button
-                                type="button"
-                                className="btn"
-                                onClick={() => void handleCheckOpenCodeAvailability()}
-                                disabled={!inTauri || availabilityBusy !== null}
-                                title="Refreshes local discovery; after cooldown expires, sends one bounded nonce probe on opencode/deepseek-v4.1-flash-free"
-                              >
-                                {availabilityBusy === "opencode" ? "Checking..." : "Check availability"}
-                              </button>
-                            )}
-                            {a.id === "groq" && a.configured && (
-                              <button
-                                type="button"
-                                className="btn"
-                                onClick={() => void handleCheckGroqModels()}
-                                disabled={!inTauri || availabilityBusy !== null}
-                                title="Authenticated GET /openai/v1/models (list access only, does not prove generation)"
-                              >
-                                {availabilityBusy === "groq" ? "Checking..." : "Check models"}
-                              </button>
-                            )}
-                            <span
-                              className={`badge ${a.status === "ready" || a.status === "running"
-                                ? "badge-ok"
-                                : a.status === "blocked" || a.status === "cooldown"
-                                  ? "badge-err"
-                                  : a.status === "detected" || a.status === "unverified"
-                                    ? "badge-warn"
-                                    : ""
-                                }`}
-                            >
-                              {a.status}
-                            </span>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-                </details>
               </>
             )}
 

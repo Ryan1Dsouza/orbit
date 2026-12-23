@@ -6,9 +6,9 @@ import { AgySetup, type AgyStatus } from "./agySetup.js";
 import { antigravityEmployees, antigravityHealth, runAntigravity, type AcpDispatcher } from "./antigravityWorker.js";
 import { Brain, MAX_ANSWER_SECONDS, routeId, type ModelCall, type ModelRoute } from "./brain.js";
 import { EmployeeRegistry, type HealthProbe } from "./employees.js";
-import { discoverAgents } from "./discovery.js";
+import { detectProviders } from "./detectProviders.js";
 import { cliStatus, type ExternalCliRunner } from "./externalCliRunner.js";
-import { classifyFailure, isOverload } from "./failures.js";
+import { classifyFailure, isOverload, isProviderFailure, plainReason, type FailureKind } from "./failures.js";
 import { DEFAULT_OLLAMA_BASE_URL, PREFERRED_OLLAMA_MODEL, probeOllama, type FetchLike } from "./ollama.js";
 import type { OpenCodeRunner } from "./opencode.js";
 import type { AgentLive } from "./liveFeed.js";
@@ -245,7 +245,7 @@ export function createProjectServices(o: ProjectServicesOptions) {
 
   /** Reports each level separately: reachable, answering, and able to produce structured output. */
   const testBrain = async (route: ModelRoute) => {
-    const result = { route: routeId(route), model: null as string | null, reachable: false, answers: false, structuredOutput: false, latencyMs: null as number | null, detail: "" };
+    const result = { route: routeId(route), model: null as string | null, reachable: false, answers: false, structuredOutput: false, latencyMs: null as number | null, detail: "", problem: null as string | null };
     const t0 = Date.now();
     const probeBrain = new Brain([route], async (r) => {
       const reply = await call(r);
@@ -264,6 +264,7 @@ export function createProjectServices(o: ProjectServicesOptions) {
     result.latencyMs = Date.now() - t0;
     if (!reply.ok) {
       result.detail = reply.reason;
+      result.problem = result.answers ? "answers, but not in the form Relay needs" : plainReason(reply.reason);
       // An HTTP error still proves something is listening there.
       if (/HTTP \d{3}/.test(reply.reason)) result.reachable = true;
     }
@@ -310,8 +311,10 @@ export function createProjectServices(o: ProjectServicesOptions) {
         failureKind: kind, repairs: 0, latencyMs: Date.now() - t0, source: "benchmark", detail,
       });
       results.push({ id: b.id, passed, latencyMs: Date.now() - t0, detail });
+      // It could not work at all, so the next exercise would only fail the same way.
+      if (kind && isProviderFailure(kind as FailureKind)) return { employeeId, results, problem: plainReason(detail) };
     }
-    return { employeeId, results };
+    return { employeeId, results, problem: null };
   };
 
   const previews = new ProjectPreviews();
@@ -408,23 +411,28 @@ export function createProjectServices(o: ProjectServicesOptions) {
         }).parse(p),
       ),
     "employees.discover": async () => {
-      const found: (ModelRoute & { local: boolean })[] = [];
+      const providers = await detectProviders({
+        fetchFn,
+        ollama: () => probeOllama({ baseUrl: ollamaBaseUrl, fetchFn }),
+        // Lists models only. Paid OpenCode models are never offered.
+        opencodeModels: async () => (await o.opencodeRunner.probeProviders()).providers.find((p) => p.id === "opencode")?.models.map((m) => m.id) ?? [],
+        cli: cliStatus,
+        agy: () => agyStatus(true),
+        key: (p) => loadScopedApiKey(p === "groq" ? "GROQ_API_KEY" : "GEMINI_API_KEY", o.loaderOptions),
+        checkKey: (p) => keys.checkCurrent(p),
+        geminiModels: async () => {
+          await gemini.refresh();
+          return gemini.known();
+        },
+      });
       const notes: string[] = [];
-      const ollama = await probeOllama({ baseUrl: ollamaBaseUrl, fetchFn });
-      if (ollama.reachable) found.push(...ollama.models.map((m) => ({ provider: "ollama", modelId: m.name, local: true })));
-      else notes.push(ollama.reason);
-      // Lists models only; it sends no prompt. Paid OpenCode models are never offered.
-      const oc = (await o.opencodeRunner.probeProviders()).providers.find((p) => p.id === "opencode");
-      if (oc?.models.length) found.push(...oc.models.map((m) => ({ provider: "opencode", modelId: m.id, local: false })));
-      else notes.push(discoverAgents().agents.some((a) => a.id === "opencode" && a.cliStatus === "detected")
-        ? "OpenCode reported no free models."
-        : "For free cloud models, install OpenCode with: npm install -g opencode-ai. Then press Find models again.");
+      const found = providers.flatMap((p) => (["ollama", "gemini", "groq", "opencode"].includes(p.id) ? (p.models ?? []).map((modelId) => ({ provider: p.id as ModelRoute["provider"], modelId, local: p.id === "ollama" })) : []));
       try {
-        found.push(...(await listCustomModels()).map((modelId) => ({ provider: "custom-openai", modelId, local: false })));
+        found.push(...(await listCustomModels()).map((modelId) => ({ provider: "custom-openai" as const, modelId, local: false })));
       } catch (err) {
-        notes.push(err instanceof Error ? err.message : String(err));
+        notes.push(`Your own server: ${err instanceof Error ? err.message : String(err)}`);
       }
-      return { added: registry.addDiscovered(found), notes };
+      return { added: registry.addDiscovered(found), notes, providers };
     },
     "employees.benchmark": (p) => {
       const q = z.object({ id: str, authorized: z.boolean().default(false) }).parse(p);
