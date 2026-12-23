@@ -1,5 +1,5 @@
 {
-  "formatId": "94c5fa272b81e0d9",
+  "formatId": "a101a0f671146e40",
   "limits": {
     "tries": 3,
     "planTokens": 4000,
@@ -16,6 +16,29 @@
       "properties": {
         "objective": {
           "type": "string"
+        },
+        "stack": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "part": {
+                "type": "string"
+              },
+              "choice": {
+                "type": "string"
+              },
+              "reason": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "part",
+              "choice",
+              "reason"
+            ],
+            "additionalProperties": false
+          }
         },
         "decisions": {
           "type": "array",

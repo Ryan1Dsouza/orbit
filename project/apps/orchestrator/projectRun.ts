@@ -4,7 +4,7 @@ import path from "node:path";
 import { z } from "zod";
 import { Brain, parseJsonReply, type BrainAsk, type BrainAttempt, type BrainReply, type ModelCall, type ModelRoute } from "./brain.js";
 import { taskLanguage, type EmployeeRegistry, type EmployeeProfile, type EmployeeView } from "./employees.js";
-import { classifyFailure, CutOffError, type FailureKind } from "./failures.js";
+import { classifyFailure, CutOffError, plainReason, type FailureKind } from "./failures.js";
 import { checkLaunch, type LaunchCheck } from "./launchCheck.js";
 import { approveMergeCandidate } from "./parallelRunner.js";
 import { retrieveRelevantProjectMemory } from "./projectMemory.js";
@@ -287,6 +287,8 @@ export interface ProjectRunnerOptions {
   call: ModelCall;
   /** The Brain's routes, in order. The first is the primary. */
   brainRoutes: () => readonly ModelRoute[];
+  /** Finds out which models could step in, before the first question. */
+  beforePlanning?: () => Promise<void>;
   onEvent?: (msg: TeamBusMessage) => void;
   onLive?: (live: AgentLive) => void;
   workerTimeoutMs?: number;
@@ -316,7 +318,15 @@ export class ProjectRunner {
   private async askBrain<T>(s: ProjectRunState, title: string, input: BrainAsk<T>): Promise<BrainReply<T>> {
     const live = this.feed.open(s.runId, { key: "plan", role: "planner", title });
     try {
-      return await this.getBrain().ask<T>({ ...input, onLive: live.onLive });
+      return await this.getBrain().ask<T>({
+        ...input, onLive: live.onLive,
+        // Said at once, so nobody watches a silent screen while Relay changes models.
+        onSetback: (a, next) => {
+          const then = !next ? "No other model is left." : next === a.route ? "It tries again." : `${next} takes over.`;
+          if (a.outcome === "failed") this.say(s, "BRAIN_UNAVAILABLE", "relay", "brain", null, `${a.route} ${plainReason(a.detail)}. ${then}`);
+          else this.say(s, "PLAN_REJECTED", "relay", "brain", null, `${a.route}: ${a.detail} ${then}`);
+        },
+      });
     } finally {
       live.done();
     }
@@ -438,7 +448,8 @@ export class ProjectRunner {
   async approve(runId: string, edited?: unknown): Promise<ProjectRunState> {
     const s = this.idle(runId, ["awaiting_plan_approval"]);
     if (edited !== undefined) {
-      const check = validatePlan(edited, await this.planEnvironment(s));
+      // A person may leave the page out on purpose.
+      const check = validatePlan(edited, { ...(await this.planEnvironment(s)), hasPage: undefined });
       if (!check.plan) throw new Error(`The edited plan cannot run. ${check.errors.join(" ")}`);
       const before = new Map(s.plan!.tasks.map((t) => [t.id, t.employeeId]));
       s.handPicked = check.plan.tasks.filter((t) => t.employeeId && t.employeeId !== before.get(t.id)).map((t) => t.id);
@@ -654,6 +665,7 @@ export class ProjectRunner {
       goal: s.goal,
       employeeIds: staff.map((e) => e.id),
       hasFile: (file: string) => existsSync(path.join(s.projectRoot, file)),
+      hasPage: scanWorkspaceContext(s.projectRoot, { maxFiles: 400, maxBytesPerFile: 200, maxTotalBytes: 200_000 }).files.some((f) => /\.(?:html|[jt]sx|vue|svelte)$/i.test(f.relPath)),
       hasTypeScript: /"typescript"\s*:/.test(readText(path.join(s.projectRoot, "package.json"))),
       hasTests: scanWorkspaceContext(s.projectRoot, { maxFiles: 400, maxBytesPerFile: 200, maxTotalBytes: 200_000 }).files.some((f) => isTestPath(f.relPath)),
     };
@@ -698,13 +710,14 @@ export class ProjectRunner {
   private async makePlan(s: ProjectRunState, live: LiveRun): Promise<void> {
     const env = await this.planEnvironment(s);
     this.say(s, "PLANNING_STARTED", "brain", "user", null, "Reading the project and preparing a plan.");
+    await this.o.beforePlanning?.();
     const size = await this.sizeGoal(s, live.controller.signal);
     if (live.controller.signal.aborted) return;
     const { system, user } = planPrompt(await this.planInput(s, size.tasks));
 
     let notes: string[] = [];
     const reply = await this.askBrain<ProjectPlan>(s, "Writing the plan", {
-      system, user, schema: PlanDraftSchema, signal: live.controller.signal, maxOutputTokens: PLAN_TOKENS, tries: PLAN_TRIES,
+      system, user, schema: PlanDraftSchema.required({ stack: true }), signal: live.controller.signal, maxOutputTokens: PLAN_TOKENS, tries: PLAN_TRIES,
       check: (value, last) => {
         const r = validatePlan(value, { ...env, settleOverlaps: last, maxTasks: size.tasks });
         if (!r.plan) return { problems: r.errors };
@@ -714,11 +727,11 @@ export class ProjectRunner {
     });
     if (live.controller.signal.aborted) return;
     s.brain = { route: reply.ok ? reply.route : null, usedBackup: reply.ok && reply.usedBackup, attempts: reply.attempts };
-    for (const a of reply.attempts.filter((x) => x.outcome !== "ok")) {
-      this.say(s, a.outcome === "failed" ? "BRAIN_UNAVAILABLE" : "PLAN_REJECTED", "relay", "brain", null, `${a.route}: ${a.detail}`);
-    }
     if (reply.ok) {
-      if (reply.usedBackup) notes.unshift(`The primary Brain was not used. ${reply.route} made this plan.`);
+      if (reply.usedBackup) {
+        const first = reply.attempts.find((a) => a.outcome !== "ok");
+        notes.unshift(`The primary Brain was not used${first ? `: ${first.route} ${first.outcome === "failed" ? plainReason(first.detail) : "gave unusable plans"}` : ""}. ${reply.route} made this plan.`);
+      }
       await this.propose(s, reply.value, "brain", notes);
     } else {
       // Say so plainly: this is not intelligent planning, just enough structure to continue safely.
@@ -1223,6 +1236,7 @@ ${inPlace ? editRules : replyRules(task.files)}`;
       `YOUR TASK (${task.id}): ${task.title}\n${task.description}`,
       `DONE WHEN:\n${task.acceptance.map((a) => `- ${a}`).join("\n")}`,
       contracts.map(describeContract).join("\n\n"),
+      plan.stack?.length ? `TECHNOLOGY:\n${plan.stack.map((x) => `- ${x.part}: ${x.choice}`).join("\n")}` : "",
       plan.decisions.length ? `TEAM DECISIONS:\n${plan.decisions.map((d) => `- ${d}`).join("\n")}` : "",
       decisions.length ? `NOTES FROM TEAMMATES:\n${decisions.map((m) => `- ${m.taskId}: ${m.body}`).join("\n")}` : "",
       others.length ? `TEAMMATES' FILES (do not write these):\n${others.map((t) => `- ${t.id} (${t.role}): ${t.files.join(", ")}${s.tasks[t.id]!.status === "done" ? " [finished]" : ""}`).join("\n")}` : "",

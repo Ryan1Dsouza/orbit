@@ -45,6 +45,8 @@ export interface BrainAsk<T> {
   /** Returns the accepted value, or the problems to send back. `last` is true on the final chance. */
   check: (value: unknown, last: boolean) => { value: T } | { problems: string[] };
   onLive?: OnLive;
+  /** Hears about every try that did not work, as it happens. `next` is the model asked after it. */
+  onSetback?: (attempt: BrainAttempt, next: string | null) => void;
 }
 
 export interface BrainAttempt {
@@ -126,7 +128,11 @@ export class Brain {
     const warm = this.routes.filter((r) => (this.coolingUntil.get(routeId(r)) ?? 0) <= now());
     const order = warm.length > 0 ? warm : this.routes;
 
-    for (const route of order) {
+    const setback = (at: number, again: boolean) => {
+      const following = again ? order[at] : order[at + 1];
+      input.onSetback?.(attempts.at(-1)!, following ? routeId(following) : null);
+    };
+    for (const [at, route] of order.entries()) {
       const id = routeId(route);
       let problems: string[] = [];
       for (let attempt = 1; attempt <= tries; attempt++) {
@@ -167,6 +173,7 @@ export class Brain {
           }
           problems = checked.problems.slice(0, 8);
           attempts.push({ route: id, outcome: "rejected", kind: "invalid_output", detail: problems.join(" "), latencyMs });
+          setback(at, attempt < tries);
         } catch (err) {
           if (input.signal.aborted) return { ok: false, attempts, reason: "Cancelled." };
           const detail = redactSecrets(err instanceof Error ? err.message : String(err));
@@ -176,6 +183,7 @@ export class Brain {
           m.failures += 1;
           m.lastError = detail.slice(0, 300);
           if (isProviderFailure(kind)) this.coolingUntil.set(id, now() + ROUTE_COOLDOWN_MS);
+          setback(at, false);
           break;
         }
       }

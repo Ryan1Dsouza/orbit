@@ -45,6 +45,9 @@ import {
   type FolderPickerKind,
 } from "./projectGuard";
 import { ClaudeReview, EditorWork } from "./OutsideHelp";
+import { patchFile } from "./CodeView";
+import { FileBrowser } from "./Workbench";
+import type { IdeLive } from "./projectTypes";
 import { EmployeesPanel } from "./EmployeesPanel";
 import { FirstRun } from "./FirstRun";
 import { EndpointSettings } from "./EndpointSettings";
@@ -339,7 +342,7 @@ export function App() {
   const [showMemoryPanel, setShowMemoryPanel] = useState(false);
   const [reviewShares, setReviewShares] = useState<StoredReviewShare[]>([]);
   const [reviewFindings, setReviewFindings] = useState<StoredReviewFinding[]>([]);
-  const [ideShares, setIdeShares] = useState<Array<{ id: string; workflowId: string; title: string; status: string; revisionHash: string; projectRoot: string }>>([]);
+  const [ideShares, setIdeShares] = useState<Array<{ id: string; workflowId: string; title: string; briefText: string; status: string; revisionHash: string; projectRoot: string }>>([]);
   const [ideProposals, setIdeProposals] = useState<Array<{ id: string; shareId: string; workflowId: string; worktreeId: string | null; clientName: string; summary: string; proposedFiles: Array<{ relPath: string; newContent: string }>; status: string }>>([]);
   const [agyConfigPreview, setAgyConfigPreview] = useState<{ globalConfigPath: string | null; workspaceConfigPath: string | null; configuredInFile: boolean; mergedConfigPreviewJson: string; backupAndRollbackSteps: string[] } | null>(null);
   const [extCliItems, setExtCliItems] = useState<Array<{ id: string; detected: boolean; resolvedVia: string | null; shimPath: string | null; resolvedCommand: string | null; resolutionKind: string; failClosedDefault: boolean; opencodeCooldown: boolean; opencodeState: string | null }>>([]);
@@ -539,36 +542,76 @@ export function App() {
     setSetUpTool(provider);
     setView("team");
   };
-  const removeIdeShare = (s: { id: string; projectRoot: string }) =>
+  const removeIdeShare = (s: { id: string; projectRoot: string; workflowId: string }) => {
+    // What it proposed goes with it. Files that were already applied stay in the project.
+    setRunResult((r) => (r?.runId === s.workflowId ? null : r));
+    setRepairResult(null);
     void workerCall("ide.share.revoke", { shareId: s.id, projectRoot: s.projectRoot }).then(() => refreshIdeMcp()).catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)));
+  };
+
+  const [ideLive, setIdeLive] = useState<Record<string, Record<string, string>>>({});
+  useEffect(() => {
+    if (!inTauri) return;
+    let off: (() => void) | null = null;
+    let gone = false;
+    listen<IdeLive>("relay://team-event", (ev) => {
+      if (ev.payload?.type !== "ide_live") return;
+      const { shareId, files } = ev.payload;
+      setIdeLive((now) => ({ ...now, [shareId]: { ...now[shareId], ...Object.fromEntries(files.map((f) => [f.path, f.content])) } }));
+    }).then((fn) => (gone ? fn() : (off = fn))).catch(() => { });
+    return () => {
+      gone = true;
+      off?.();
+    };
+  }, [inTauri]);
+  const [agyModels, setAgyModels] = useState<{ id: string; label: string }[]>([]);
+  const [agyModel, setAgyModel] = useState(() => localStorage.getItem("relay.agyModel") ?? "");
+  const canUseAgy = acpStatus?.status === "available";
+  useEffect(() => {
+    if (!inTauri || !canUseAgy) return;
+    workerCall<{ models: { id: string; label: string }[] }>("agy.status").then((r) => setAgyModels(r.models)).catch(() => { });
+  }, [inTauri, canUseAgy]);
+  /** The work this window started, so its result opens by itself. */
+  const startedShare = useRef<string | null>(null);
 
   const handleShareIdeTask = useCallback(
-    async (start: boolean) => {
+    async (start: boolean, rework?: { proposal: (typeof ideProposals)[number]; feedback: string }) => {
       if (!inTauri) return;
       setError(null);
+      const task = rework ? ideShares.find((x) => x.id === rework.proposal.shareId) : null;
+      if (rework && !task) return setError("The original task was not found. Send the goal again.");
+      const text = task ? task.briefText : goal.trim();
       try {
         const res = await workerCall<{ ok: boolean; error?: string; share?: { id: string } }>("ide.share.create", {
           projectRoot: activeProject?.rootPath ?? undefined,
           worktreeId: activeWorktree?.id ?? undefined,
           worktreePath: activeWorktree?.worktreePath ?? undefined,
           baseHeadSha: activeWorktree?.baseHeadSha ?? undefined,
-          title: goal.trim().slice(0, 120),
-          briefText: goal.trim(),
+          title: task ? task.title : text.slice(0, 120),
+          briefText: text,
         });
         if (!res.ok) {
           setError(res.error ?? "Could not share IDE task brief.");
           return;
         }
         if (start && res.share) {
-          const begun = await workerCall<{ ok: boolean; error?: string }>("acp.dispatch", { shareId: res.share.id });
-          if (!begun.ok) setError(begun.error ?? "Antigravity could not be started.");
+          const begun = await workerCall<{ ok: boolean; error?: string }>("acp.dispatch", {
+            shareId: res.share.id, modelId: agyModels.some((m) => m.id === agyModel) ? agyModel : undefined,
+            ...(rework ? { reworkOf: rework.proposal.id, feedback: rework.feedback } : {}),
+          });
+          if (begun.ok) startedShare.current = res.share.id;
+          else {
+            setError(begun.error ?? "Antigravity could not be started.");
+            // A task nobody works on would only block the next one.
+            await workerCall("ide.share.revoke", { shareId: res.share.id, projectRoot: activeProject?.rootPath });
+          }
         }
         await refreshIdeMcp(activeProject?.rootPath);
       } catch (err) {
         if (mountedRef.current) setError(err instanceof Error ? err.message : String(err));
       }
     },
-    [inTauri, activeProject, activeWorktree, goal, refreshIdeMcp],
+    [inTauri, activeProject, activeWorktree, goal, refreshIdeMcp, ideShares, agyModels, agyModel],
   );
 
   const applyRunnersForRoot = useCallback((runners: ApprovedRunnerSpec[], rootPath: string | null) => {
@@ -623,7 +666,7 @@ export function App() {
         };
         setRunResult({
           runId: prop.workflowId,
-          goal: prop.summary,
+          goal: ideShares.find((x) => x.id === prop.shareId)?.briefText ?? prop.summary,
           projectRoot: activeProject.rootPath,
           worktreeId: prop.worktreeId,
           revisionHash: prop.id,
@@ -638,7 +681,7 @@ export function App() {
           startedAt: new Date().toISOString(),
           completedAt: new Date().toISOString(),
           durationMs: 0,
-          summary: `IDE-initiated MCP proposal from ${prop.clientName}. Review diff and approve to apply & run real tests.`,
+          summary: prop.summary,
           teamConfig,
         });
       } catch (err) {
@@ -647,8 +690,33 @@ export function App() {
         }
       }
     },
-    [inTauri, activeProject, activeWorktree, teamConfig],
+    [inTauri, activeProject, activeWorktree, teamConfig, ideShares],
   );
+
+  useEffect(() => {
+    const done = ideProposals.find((p) => p.shareId === startedShare.current);
+    if (!done) return;
+    startedShare.current = null;
+    setRepairResult(null);
+    void handleLoadIdeProposal(done);
+  }, [ideProposals, handleLoadIdeProposal]);
+  /** The proposal on screen, when it came from Antigravity or the user's editor. */
+  const openProposal = ideProposals.find((p) => p.id === runResult?.revisionHash) ?? null;
+  const [feedback, setFeedback] = useState("");
+  const reworking = ideShares.some((x) => x.status === "pending");
+  const askForRework = (text: string) => {
+    if (!openProposal || !text.trim()) return;
+    setFeedback("");
+    void handleShareIdeTask(true, { proposal: openProposal, feedback: text });
+  };
+  const discardChanges = () => {
+    const from = openProposal && ideShares.find((x) => x.id === openProposal.shareId);
+    if (from) removeIdeShare(from);
+    else {
+      setRunResult(null);
+      setRepairResult(null);
+    }
+  };
 
   const handleForgetProjectMemory = useCallback(
     async (id: string) => {
@@ -2461,6 +2529,15 @@ export function App() {
                     <button type="button" className={activeProject && gitInfo?.isGitRepo ? "btn" : "btn btn-primary"} onClick={() => void handleRun()} disabled={!inTauri || !goal.trim()}>
                       {activeProject && gitInfo?.isGitRepo ? "Quick single change" : "Run"}
                     </button>
+                    {activeProject && canUseAgy && agyModels.length > 0 && (
+                      <select className="select" style={{ width: "auto" }} aria-label="Antigravity model" value={agyModels.some((m) => m.id === agyModel) ? agyModel : ""} onChange={(e) => {
+                        setAgyModel(e.target.value);
+                        localStorage.setItem("relay.agyModel", e.target.value);
+                      }}>
+                        <option value="">Antigravity's own choice</option>
+                        {agyModels.map((m) => <option key={m.id} value={m.id}>{m.label}</option>)}
+                      </select>
+                    )}
                     {activeProject && (
                       <button
                         type="button"
@@ -2478,7 +2555,7 @@ export function App() {
             </div>
 
             {activeProject && (
-              <EditorWork shares={ideShares} runs={ideRuns} proposals={ideProposals} onReview={(p) => void handleLoadIdeProposal(p)}
+              <EditorWork call={workerCall} live={ideLive} openId={openProposal?.id ?? null} shares={ideShares} runs={ideRuns} proposals={ideProposals} onReview={(p) => void handleLoadIdeProposal(p)}
                 onStop={(s) => void workerCall("acp.cancel", { runId: s.workflowId }).then(() => refreshIdeMcp()).catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)))} onRemove={removeIdeShare} />
             )}
 
@@ -2495,7 +2572,7 @@ export function App() {
               />
             )}
 
-            {!teamRunId && (activeRunId || runResult) && <div className="steps-strip" aria-label="Pipeline status">
+            {!teamRunId && !openProposal && (activeRunId || runResult) && <div className="steps-strip" aria-label="Pipeline status">
               {([
                 ["manager", "Brain", shortProviderName(teamConfig.manager.primary.provider)],
                 ["builder", "Builder", assistedBuilderLabel ? "IDE MCP" : shortProviderName(teamConfig.builder.primary.provider)],
@@ -2566,7 +2643,7 @@ export function App() {
               </div>
             )}
 
-            {runResult && (
+            {runResult && !openProposal && (
               <div className={`notice ${runResult.status === "completed" ? "notice-ok" : runResult.status === "awaiting_patch_approval" || runResult.status === "paused_crash_recovery" || runResult.status === "awaiting_assisted_builder" || runResult.status === "paused_no_eligible_route" ? "notice-warn" : "notice-err"}`}>
                 <strong>
                   {runResult.status === "completed"
@@ -2644,7 +2721,7 @@ export function App() {
               <div className="diff-card">
                 <div className="diff-head">
                   <div>
-                    <strong>Proposed changes ({runResult.patchPreview.files.length} file(s))</strong>{" "}
+                    <strong>{openProposal ? (/antigravity/i.test(openProposal.clientName) ? "Antigravity's changes" : "Your editor's changes") : "Proposed changes"}: {runResult.patchPreview.files.length === 1 ? "1 file" : `${runResult.patchPreview.files.length} files`}</strong>{" "}
                     <span className="badge badge-ok">+{runResult.patchPreview.totalAdded}</span>{" "}
                     <span className="badge badge-err">-{runResult.patchPreview.totalRemoved}</span>{" "}
                     {runResult.patchPreview.staleCount > 0 && (
@@ -2657,6 +2734,7 @@ export function App() {
                         Rollback patch
                       </button>
                     )}
+                    {runResult.patchPreview.patchId !== settledPatchId && <button type="button" className="btn btn-ghost" disabled={repairBusy} onClick={discardChanges}>Discard</button>}
                     <button
                       type="button"
                       className="btn btn-primary"
@@ -2688,24 +2766,29 @@ export function App() {
                     <div style={{ marginTop: 4, whiteSpace: "pre-wrap" }}>{latestReview.content.slice(0, 1200)}</div>
                   </div>
                 ) : (
-                  <div className="hint" style={{ marginTop: 8 }}>No reviewer checked this change.</div>
+                  <div className="hint">{openProposal ? openProposal.summary : "No reviewer checked this change."}</div>
                 )}
 
-                {runResult.patchPreview.files.map((f) => (
-                  <pre key={f.relPath} className="diff-pre">
-                    {f.diffText.split("\n").map((line, idx) => (
-                      <span
-                        key={idx}
-                        className={line.startsWith("+") && !line.startsWith("+++") ? "diff-add" : line.startsWith("-") && !line.startsWith("---") ? "diff-del" : "diff-ctx"}
-                      >
-                        {line}
-                      </span>
-                    ))}
-                  </pre>
-                ))}
                 {inTauri && activeProject && runResult.patchPreview.staleCount === 0 && runResult.patchPreview.patchId !== settledPatchId && (
                   <ClaudeReview call={workerCall} projectRoot={activeProject.rootPath} workflowId={runResult.runId} goal={runResult.goal}
-                    diff={runResult.patchPreview.files.map((f) => f.diffText).join("\n\n")} onSetUp={() => openSetup("claude-desktop")} />
+                    diff={runResult.patchPreview.files.map((f) => f.diffText).join("\n\n")} onSetUp={() => openSetup("claude-desktop")}
+                    busy={reworking} fixer="Antigravity" onFix={openProposal && canUseAgy ? askForRework : undefined} />
+                )}
+                {openProposal && canUseAgy && runResult.patchPreview.patchId !== settledPatchId && (
+                  <form className="run-row" onSubmit={(e) => {
+                    e.preventDefault();
+                    askForRework(feedback);
+                  }}>
+                    <input className="input" aria-label="What Antigravity should change" placeholder="Tell Antigravity what to change" value={feedback} onChange={(e) => setFeedback(e.target.value)} />
+                    <button type="submit" className="btn" disabled={reworking || !feedback.trim()}>{reworking ? "Working…" : "Ask for changes"}</button>
+                  </form>
+                )}
+                {activeProject && (
+                  <details open className="files-fold">
+                    <summary>Files and code</summary>
+                    <FileBrowser key={runResult.revisionHash} call={workerCall} root={activeWorktree && activeWorktree.id === runResult.worktreeId ? activeWorktree.worktreePath : activeProject.rootPath} version={`${runResult.revisionHash}${settledPatchId}`}
+                      changes={runResult.patchPreview.files.map((f) => ({ path: f.relPath, state: f.existed ? "edited" as const : "added" as const, code: patchFile(f) }))} />
+                  </details>
                 )}
               </div>
             )}
@@ -2756,6 +2839,12 @@ export function App() {
                         <li key={i}>{note}</li>
                       ))}
                     </ul>
+                  )}
+                  {repairResult.status !== "passed" && openProposal && canUseAgy && repairResult.testResults.length > 0 && (
+                    <button type="button" className="btn" style={{ marginTop: 8 }} disabled={reworking || repairBusy} onClick={() => {
+                      const last = repairResult.testResults.at(-1)!;
+                      askForRework(`The project's tests failed with your code. Fix the cause.\n${last.commandLabel}\n${`${last.stdout}\n${last.stderr}`.trim().slice(-5_000)}`);
+                    }}>Ask Antigravity to fix this</button>
                   )}
                   {repairResult.testResults.map((t, i) => (
                     <pre key={i} className="mono-block" style={{ marginTop: 8 }}>

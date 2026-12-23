@@ -8,11 +8,12 @@ import { Brain, MAX_ANSWER_SECONDS, routeId, type ModelCall, type ModelRoute } f
 import { EmployeeRegistry, type HealthProbe } from "./employees.js";
 import { discoverAgents } from "./discovery.js";
 import { cliStatus, type ExternalCliRunner } from "./externalCliRunner.js";
-import { classifyFailure } from "./failures.js";
+import { classifyFailure, isOverload } from "./failures.js";
 import { DEFAULT_OLLAMA_BASE_URL, PREFERRED_OLLAMA_MODEL, probeOllama, type FetchLike } from "./ollama.js";
 import type { OpenCodeRunner } from "./opencode.js";
 import type { AgentLive } from "./liveFeed.js";
 import { DOWNLOADS, FirstRun } from "./firstRun.js";
+import { GeminiModels } from "./geminiModels.js";
 import { openLink } from "./openLink.js";
 import { ProjectPreviews } from "./projectPreview.js";
 import { ProjectRunner } from "./projectRun.js";
@@ -84,8 +85,19 @@ export function createProjectServices(o: ProjectServicesOptions) {
   /** The user's choices, then the local model as the last resort. */
   const brainRoutes = (): ModelRoute[] => {
     const { routes } = brainSettings();
-    return routes.some((r) => routeId(r) === routeId(LOCAL_BRAIN)) ? routes : [...routes, LOCAL_BRAIN];
+    const local = routes.findIndex((r) => routeId(r) === routeId(LOCAL_BRAIN));
+    // Local models first is a choice for privacy or cost, so nothing is put ahead of them.
+    if (local === 0) return routes;
+    const all: ModelRoute[] = local > 0 ? routes.slice(0, local) : [...routes];
+    const add = (r: ModelRoute) => void (all.some((x) => routeId(x) === routeId(r)) || all.push(r));
+    // A model the user chose may be overloaded. Others behind the same key, then Groq if it is on the team, are far better than the small local one.
+    if (all.some((r) => r.provider === "gemini")) {
+      gemini.known().forEach((modelId) => add({ provider: "gemini", modelId, timeoutSeconds: 60 }));
+      registry.profiles().filter((p) => p.provider === "groq" && p.enabled && loadScopedApiKey("GROQ_API_KEY", o.loaderOptions)).forEach((p) => add({ provider: "groq", modelId: p.modelId, timeoutSeconds: 60 }));
+    }
+    return [...all, ...(local > 0 ? routes.slice(local) : [LOCAL_BRAIN])];
   };
+  const gemini = new GeminiModels(() => loadScopedApiKey("GEMINI_API_KEY", o.loaderOptions), fetchFn);
 
   const keys = createProviderKeys({ store: o.store, fetchFn, loaderOptions: o.loaderOptions, customBaseUrl: () => brainSettings().customEndpoint?.baseUrl ?? null });
 
@@ -110,7 +122,22 @@ export function createProjectServices(o: ProjectServicesOptions) {
       heard = true;
       req.onLive!({ kind: "text", text });
     });
-    const reply = await callModel(req, onText);
+    const reply = await callModel(req, onText).catch(async (err: unknown) => {
+      // A builder whose Gemini model is full continues on another one behind the same key. The Brain has its own list.
+      if (req.route.provider !== "gemini" || !req.workspace || heard) throw err;
+      await gemini.refresh();
+      let last = err;
+      for (const modelId of gemini.known().filter((m) => m !== req.route.modelId)) {
+        if (req.signal.aborted || !isOverload(last instanceof Error ? last.message : String(last))) break;
+        req.onLive?.({ kind: "action", text: `${req.route.modelId} is busy, so ${modelId} continues` });
+        try {
+          return await callModel({ ...req, route: { ...req.route, modelId } }, onText);
+        } catch (next) {
+          last = next;
+        }
+      }
+      throw last;
+    });
     // Providers that cannot stream are shown once they have answered.
     if (onText && !heard) onText(reply.text);
     return reply;
@@ -175,7 +202,7 @@ export function createProjectServices(o: ProjectServicesOptions) {
 
   const registry = new EmployeeRegistry(o.store, probe);
   const runner = new ProjectRunner({
-    store: o.store, registry, supervisor: o.orchestrator.getSupervisor(), call, brainRoutes, onEvent: o.onEvent, onLive: o.onLive,
+    store: o.store, registry, supervisor: o.orchestrator.getSupervisor(), call, brainRoutes, beforePlanning: () => (brainSettings().routes.some((r) => r.provider === "gemini") ? gemini.refresh() : Promise.resolve()), onEvent: o.onEvent, onLive: o.onLive,
   });
 
   const listCustomModels = async (): Promise<string[]> => {

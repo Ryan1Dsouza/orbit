@@ -229,7 +229,8 @@ export function createWorkerHandler(options: WorkerHandlerOptions = {}) {
     });
 
   const acpManager = new AcpClientManager();
-  const ideAutoRunner = new IdeAutoRunner((store, r) => acpManager.dispatchTask(store, r));
+  const ideAutoRunner = new IdeAutoRunner((store, r) => (options.acp ?? acpManager).dispatchTask(store, r),
+    (live) => options.onNotification?.({ jsonrpc: "2.0", method: "team_event", params: live } as unknown as JsonRpcNotification));
   const externalCliRunner = new ExternalCliRunner(runner);
 
   const teamOrchestrator = new TeamOrchestrator({
@@ -1349,6 +1350,8 @@ export function createWorkerHandler(options: WorkerHandlerOptions = {}) {
           req.id,
           scanWorkspaceContext(p.rootDir.trim(), {
             maxFiles: typeof p.maxFiles === "number" ? p.maxFiles : 60,
+            // For reading on screen. Models get the smaller default.
+            ...(p.forViewing === true ? { maxFiles: 400, maxBytesPerFile: 120_000, maxTotalBytes: 2_000_000 } : {}),
           }),
         );
       }
@@ -1915,7 +1918,10 @@ export function createWorkerHandler(options: WorkerHandlerOptions = {}) {
         const p = reqParamsAsRecord(parsed.params);
         // A shared task runs in the background; ide.share.list reports its progress.
         if (typeof p.shareId === "string") {
-          const { ok, error } = ideAutoRunner.start(getStore(), p.shareId);
+          const { ok, error } = ideAutoRunner.start(getStore(), p.shareId, {
+            modelId: typeof p.modelId === "string" && p.modelId.trim() ? p.modelId.trim() : undefined,
+            rework: typeof p.reworkOf === "string" && typeof p.feedback === "string" && p.feedback.trim() ? { proposalId: p.reworkOf, feedback: p.feedback.trim() } : undefined,
+          });
           return successResponse(parsed.id, { ok, error });
         }
         if (typeof p.projectRoot !== "string" || typeof p.worktreePath !== "string" || typeof p.prompt !== "string") {

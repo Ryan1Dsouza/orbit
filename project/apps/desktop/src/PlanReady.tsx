@@ -2,7 +2,9 @@ import { useEffect, useRef } from "react";
 import type { ProjectPlan } from "./projectTypes";
 
 /** Shown at the top of a run as soon as its plan needs a decision. It scrolls into view once, when it appears. */
-export function PlanReady({ plan, edited, degraded, busy, modelName, onApprove, onDetails }: {
+export function PlanReady({ plan, edited, degraded, busy, modelName, chosen, onApprove, onDetails }: {
+  /** Who would really do a task now, and why. Null when nobody can. */
+  chosen: (taskId: string) => { employeeId: string | null; reason: string } | null;
   plan: ProjectPlan; edited: boolean; degraded: boolean; busy: boolean; modelName: (id: string | null | undefined) => string; onApprove: () => void; onDetails: () => void;
 }) {
   const card = useRef<HTMLDivElement>(null);
@@ -12,14 +14,25 @@ export function PlanReady({ plan, edited, degraded, busy, modelName, onApprove, 
   return (
     <div ref={card} className="plan-ready" role="status">
       <h3>{degraded ? "Relay needs you: check this plan" : "Your plan is ready"}</h3>
+      {!degraded && <p className="plan-goal">{plan.objective}</p>}
       <p>Nothing has been built yet. Read the {plan.tasks.length === 1 ? "step" : `${plan.tasks.length} steps`} below, then approve to start.</p>
+      {(plan.stack?.length ?? 0) > 0 && (
+        <section>
+          <h4>How it will be built</h4>
+          <dl className="plan-stack">{plan.stack!.map((x) => <div key={x.part + x.choice}><dt>{x.part}</dt><dd><strong>{x.choice}</strong> {x.reason}</dd></div>)}</dl>
+        </section>
+      )}
+      {plan.decisions.length > 0 && <section><h4>What was decided</h4><ul>{plan.decisions.map((d) => <li key={d}>{d}</li>)}</ul></section>}
+      <h4>Steps</h4>
       <ol>
         {plan.tasks.map((t) => (
           <li key={t.id}>
             <strong>{t.title}</strong>
             <p>{t.description}</p>
+            {t.acceptance.length > 0 && <ul>{t.acceptance.map((a) => <li key={a}>{a}</li>)}</ul>}
+            {!edited && chosen(t.id)?.employeeId === null && <div className="notice notice-warn">Nobody on your team can do this step right now. {chosen(t.id)!.reason} Choose another model for it with "Change the plan", or change who builds on the Team page.</div>}
             <small>
-              <span>Built by: {modelName(t.employeeId)}</span>
+              <span>Built by: {!edited && chosen(t.id) ? (chosen(t.id)!.employeeId ? modelName(chosen(t.id)!.employeeId) : "nobody yet") : modelName(t.employeeId)}</span>
               <span>Files: {t.files.join(", ") || "not listed"}</span>
               {t.dependsOn.length > 0 && <span>Starts after: {t.dependsOn.map(title).join(", ")}</span>}
             </small>

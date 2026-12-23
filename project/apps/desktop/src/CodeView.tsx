@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 
 interface Line { kind: "add" | "del" | "same" | "gap"; no: number | null; text: string }
 export interface CodeFile { path: string; isNew: boolean; added: number; removed: number; lines: Line[] }
@@ -30,6 +30,10 @@ export function parseDiff(diff: string): CodeFile[] {
   });
 }
 
+/** One file of a change that Relay itself compared. */
+export const patchFile = (f: { relPath: string; existed: boolean; diffText: string }): CodeFile =>
+  parseDiff(`diff --git a/${f.relPath} b/${f.relPath}\n${f.existed ? "" : "new file mode 100644\n"}${f.diffText}`)[0]!;
+
 const TOKEN = /(\/\/.*$|\/\*.*?\*\/|<!--.*?-->)|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)|\b(import|export|from|const|let|var|function|return|if|else|for|while|of|in|new|class|async|await|try|catch|throw|switch|case|default|break|continue|null|true|false|typeof|undefined)\b|\b(\d+(?:\.\d+)?)\b/g;
 export function paint(text: string): ReactNode {
   const out: ReactNode[] = [];
@@ -50,11 +54,19 @@ export const plainFile = (path: string, text: string): CodeFile => {
 };
 
 /** One file the team has written or changed. */
-export function CodePane({ file }: { file: CodeFile }) {
+export function CodePane({ file, follow = false }: { file: CodeFile; /** Stays at the newest line until the reader scrolls up. */ follow?: boolean }) {
+  const box = useRef<HTMLPreElement>(null);
+  const atEnd = useRef(true);
+  useEffect(() => {
+    if (follow && atEnd.current && box.current) box.current.scrollTop = box.current.scrollHeight;
+  }, [file, follow]);
   return (
     <div className="code-view">
       <div className="code-meta"><span>{file.path}</span><span>{file.isNew ? `${file.added} lines` : `${file.added} added, ${file.removed} removed`}</span></div>
-      <pre className="code-body" tabIndex={0}>
+      <pre className="code-body" tabIndex={0} ref={box} onScroll={(e) => {
+        const el = e.currentTarget;
+        atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 32;
+      }}>
         {file.lines.slice(0, 1_500).map((l, i) => (
           <div key={i} className={`code-line ${file.isNew ? "" : `code-${l.kind}`}`}><i>{l.no ?? ""}</i><span>{l.kind === "gap" ? "…" : paint(l.text)}</span></div>
         ))}

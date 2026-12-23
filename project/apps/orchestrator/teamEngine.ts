@@ -32,6 +32,7 @@ import {
   verifyShippingResponse,
   type VerificationResult,
 } from "./verifier.js";
+import { isEventStream, readEvents } from "./sse.js";
 import { GEMINI_FLASH_ENDPOINT, GEMINI_FLASH_MODEL, GROQ_CHAT_ENDPOINT, GROQ_MODEL } from "./workflowDraft.js";
 import { screenRepairEdits } from "./repairPolicy.js";
 import {
@@ -358,6 +359,8 @@ async function readOllamaStream(body: ReadableStream<Uint8Array>, onText: (piece
   return { ...last, message: { content: text } };
 }
 
+const GEMINI_THINKING_ROOM = 2_000;
+
 export async function callSingleTarget(options: {
   target: RoleModelTarget;
   system: string;
@@ -379,7 +382,7 @@ export async function callSingleTarget(options: {
   authorizedProviders?: ReadonlyArray<"codex" | "claude-code">;
   externalCliFixtures?: Partial<Record<"codex" | "claude-code", { command: string; args: string[]; label: string }>>;
   onChunk?: (chunk: string) => void;
-  /** Local models only: hears the reply while it is written. */
+  /** Hears the reply while it is written, where the provider can stream. */
   onText?: (piece: string) => void;
   loaderOptions?: ScopedKeyLoaderOptions;
   customEndpoint?: CustomOpenAiConfig | null;
@@ -546,12 +549,14 @@ export async function callSingleTarget(options: {
         },
         body: JSON.stringify({
           model: groqModel,
+          ...(options.onText ? { stream: true } : {}),
           temperature: options.temperature ?? 0.2,
           max_tokens: options.maxOutputTokens ?? 900,
           ...(options.jsonSchema ? { response_format: { type: "json_object" } } : {}),
           ...(/gpt-oss/i.test(groqModel) ? { reasoning_effort: "low" } : {}),
           messages: [
-            { role: "system", content: options.system },
+            // Groq only promises some JSON, so the shape is spelled out.
+            { role: "system", content: options.jsonSchema ? `${options.system}\n\nJSON SCHEMA:\n${JSON.stringify(options.jsonSchema)}` : options.system },
             { role: "user", content: options.user },
           ],
         }),
@@ -568,6 +573,22 @@ export async function callSingleTarget(options: {
                 ? " (rate/quota limit reached)"
                 : "";
         throw new Error(`Groq HTTP ${res.status}${hint}: ${body || res.statusText}`);
+      }
+      if (options.onText && res.body && isEventStream(res)) {
+        let text = "";
+        let ended: unknown;
+        await readEvents(res.body, (d) => {
+          const c = (d as { choices?: { finish_reason?: unknown; delta?: { content?: unknown } }[]; error?: { message?: string } });
+          if (c.error) throw new Error(`Groq: ${redactSecrets(c.error.message ?? "stream failed", secretToRedact)}`);
+          const piece = c.choices?.[0]?.delta?.content;
+          ended = c.choices?.[0]?.finish_reason ?? ended;
+          if (typeof piece !== "string" || !piece) return;
+          text += piece;
+          options.onText!(piece);
+        });
+        if (options.maxOutputTokens && ended === "length") throw new CutOffError(options.maxOutputTokens, text.trim());
+        if (!text.trim()) throw new Error("Groq returned empty text.");
+        return { text: text.trim() };
       }
       const data = (await res.json()) as {
         choices?: Array<{ finish_reason?: unknown; message?: { content?: unknown; reasoning?: unknown } }>;
@@ -592,7 +613,10 @@ export async function callSingleTarget(options: {
         throw new Error("GEMINI_API_KEY is not configured.");
       }
       secretToRedact = [apiKey];
-      const res = await options.fetchFn(GEMINI_FLASH_ENDPOINT, {
+      const streaming = Boolean(options.onText);
+      const model = options.target.modelId && /^[\w.-]+$/.test(options.target.modelId) ? options.target.modelId : GEMINI_FLASH_MODEL;
+      const address = GEMINI_FLASH_ENDPOINT.replace(`${GEMINI_FLASH_MODEL}:generateContent`, `${model}:${streaming ? "streamGenerateContent?alt=sse" : "generateContent"}`);
+      const res = await options.fetchFn(address, {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -603,8 +627,9 @@ export async function callSingleTarget(options: {
           contents: [{ role: "user", parts: [{ text: options.user }] }],
           generationConfig: {
             temperature: options.temperature ?? 0.2,
-            maxOutputTokens: options.maxOutputTokens ?? 900,
-            ...(options.jsonSchema ? { responseMimeType: "application/json" } : {}),
+            // Gemini counts its thinking as output, so a short answer needs room for both.
+            maxOutputTokens: (options.maxOutputTokens ?? 900) + GEMINI_THINKING_ROOM,
+            ...(options.jsonSchema ? { responseMimeType: "application/json", responseJsonSchema: options.jsonSchema } : {}),
           },
         }),
         signal: combined.signal,
@@ -613,16 +638,26 @@ export async function callSingleTarget(options: {
         const body = redactSecrets(await res.text(), secretToRedact).slice(0, 220);
         throw new Error(`Gemini HTTP ${res.status}: ${body || res.statusText}`);
       }
-      const data = (await res.json()) as {
-        candidates?: Array<{ content?: { parts?: Array<{ text?: unknown }> } }>;
-      };
-      const text =
-        data.candidates?.[0]?.content?.parts
-          ?.map((p) => (typeof p?.text === "string" ? p.text : ""))
-          .join("")
-          .trim() ?? "";
+      type Piece = { candidates?: Array<{ finishReason?: unknown; content?: { parts?: Array<{ text?: unknown; thought?: unknown }> } }> };
+      const said = (d: Piece) => d.candidates?.[0]?.content?.parts?.map((p) => (typeof p?.text === "string" && p.thought !== true ? p.text : "")).join("") ?? "";
+      let text = "";
+      let ended: unknown;
+      if (streaming && res.body && isEventStream(res)) {
+        await readEvents(res.body, (d) => {
+          const piece = said(d as Piece);
+          ended = (d as Piece).candidates?.[0]?.finishReason ?? ended;
+          text += piece;
+          if (piece) options.onText!(piece);
+        });
+      } else {
+        const data = (await res.json()) as Piece;
+        text = said(data);
+        ended = data.candidates?.[0]?.finishReason;
+      }
+      text = text.trim();
+      if (options.maxOutputTokens && ended === "MAX_TOKENS") throw new CutOffError(options.maxOutputTokens, text);
       if (!text) throw new Error("Gemini returned empty text.");
-      return { text };
+      return { text, model };
     }
 
     // custom-openai (Kaggle T4x2 / Colab / LM Studio hook — opt-in, no default paid calls)

@@ -2288,8 +2288,8 @@ textarea:focus-visible {
 .sentence { display: inline-block; }
 .sentence::first-letter { text-transform: uppercase; }
 /* With a run open, the code needs the full width, so the side column moves below it. */
-.workspace-grid:has(.run-panel) { grid-template-columns: minmax(0, 1fr); }
-.workspace-grid:has(.run-panel) .workspace-rail { position: static; display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); align-items: start; gap: 16px; }
+.workspace-grid:has(.run-panel, .workbench) { grid-template-columns: minmax(0, 1fr); }
+.workspace-grid:has(.run-panel, .workbench) .workspace-rail { position: static; display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); align-items: start; gap: 16px; }
 .run-panel { scroll-margin-top: 84px; }
 
 .code-view { color-scheme: dark; --code-bg: #1d211e; --code-ink: #e4e7e0; --code-dim: #9aa39b; min-width: 0; overflow: hidden; border-radius: var(--radius-md); background: var(--code-bg); color: var(--code-ink); }
@@ -2446,3 +2446,21 @@ details.drawer-section[open] > * + * { margin-top: 10px; }
 .helper-level.is-medium { color: #8a5a00; }
 [data-theme="dark"] .helper-level.is-high { color: #ff9b9b; }
 [data-theme="dark"] .helper-level.is-medium { color: #f0c069; }
+
+.files-fold > summary { margin-bottom: 8px; font-weight: 600; cursor: pointer; }
+.tree .is-same > span { color: var(--text-secondary); }
+.tree .is-added small, .tree .is-edited small { color: var(--accent); }
+
+.plan-ready h4 { margin: 16px 0 6px; font-size: 14px; }
+.plan-ready .plan-goal { margin-bottom: 8px; font-size: 16px; max-width: 72ch; }
+.plan-ready section > ul, .plan-ready ol ul { margin: 0; padding-left: 20px; }
+.plan-ready ul li { padding: 2px 0; background: none; }
+.plan-ready ul li::before { content: none; }
+.plan-stack { display: grid; gap: 6px; margin: 0; }
+.plan-stack > div { display: grid; grid-template-columns: 90px minmax(0, 1fr); gap: 12px; }
+.plan-stack dt { color: var(--text-secondary); }
+.plan-stack dd { margin: 0; }
+
+.live-term-out { margin: 6px 0; padding-left: 10px; border-left: 2px solid #35513f; }
+.live-term-out > div { color: #8b978e; }
+.live-term-out pre { margin: 2px 0 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }

@@ -21,6 +21,8 @@ export interface ContractItem { name: string; input: string; output: string; err
 
 export interface ProjectPlan {
   objective: string;
+  /** Missing in plans made by an older Relay. */
+  stack?: { part: string; choice: string; reason: string }[];
   decisions: string[];
   contracts: { id: string; title: string; kind: string; items: ContractItem[]; version: number }[];
   tasks: PlanTask[];
@@ -88,8 +90,13 @@ export interface AgentLive {
   files: string[];
   says: string;
   actions: string[];
+  /** The plan in words, while it is written. */
+  lines?: string[];
   updatedAt: string;
 }
+
+/** Code that Antigravity is writing for a task it does alone. Only the files that changed since the last one. */
+export interface IdeLive { type: "ide_live"; runId: string; shareId: string; files: { path: string; content: string }[] }
 
 export interface Employee {
   id: string;

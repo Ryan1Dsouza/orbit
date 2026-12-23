@@ -26,6 +26,8 @@ export interface AgentLive {
   /** Words meant for people, without code or data. */
   says: string;
   actions: string[];
+  /** The plan in words, line by line, while it is written. */
+  lines: string[];
   updatedAt: string;
 }
 
@@ -55,6 +57,45 @@ export function stepsInPlan(text: string): string[] {
   });
 }
 
+const PLAN_PARTS = /"(objective|part|choice|reason|title|description|name)"\s*:\s*"((?:[^"\\]|\\.)*)|"(decisions|contracts|tasks)"\s*:\s*\[/g;
+const unquote = (raw: string): string => {
+  try {
+    return JSON.parse(`"${raw}"`) as string;
+  } catch {
+    // The last text may stop in the middle of an escape.
+    return raw.replace(/\\(?:u[0-9a-f]{0,3})?$/i, "").replace(/\\n/g, " ").replace(/\\(.)/g, "$1");
+  }
+};
+
+/** A plan as readable lines. It may still be half written; its last line then grows. */
+export function planInWords(text: string): string[] {
+  const lines: string[] = [];
+  let part = "";
+  let within = "";
+  for (const m of text.matchAll(PLAN_PARTS)) {
+    if (m[3]) {
+      within = m[3];
+      if (within !== "decisions") continue;
+      const list = text.slice(m.index + m[0].length).split(/\]\s*,\s*"(?:contracts|tasks|launch|stack|objective)"/)[0]!;
+      for (const d of list.matchAll(/"((?:[^"\\]|\\.)*)/g)) {
+        const said = unquote(d[1]!).trim();
+        if (/\w/.test(said)) lines.push(`Decision: ${said}`);
+      }
+      continue;
+    }
+    const said = unquote(m[2]!).trim();
+    if (!said) continue;
+    if (m[1] === "objective") lines.push(`Goal: ${said}`);
+    else if (m[1] === "part") part = said;
+    else if (m[1] === "choice") lines.push(`Use ${said}${part ? ` for ${part.toLowerCase()}` : ""}`);
+    else if (m[1] === "reason") lines.push(`  because ${said}`);
+    else if (m[1] === "title" && within === "tasks") lines.push(`Step: ${said}`);
+    else if (m[1] === "description" && within === "tasks") lines.push(`  ${said}`);
+    else if (m[1] === "name" && within === "contracts") lines.push(`Connection: ${said}`);
+  }
+  return lines;
+}
+
 const prose = (text: string) => text.replace(/^```[\s\S]*?(?:^```[^\n]*$|$(?![\s\S]))/gm, "").replace(/\n{3,}/g, "\n\n").trim();
 
 interface Entry { shown: AgentLive; text: string; timer: ReturnType<typeof setTimeout> | null }
@@ -77,7 +118,7 @@ export class LiveFeed {
     const entry: Entry = {
       text: "", timer: null,
       // The last file stays visible until the next one starts.
-      shown: { type: "agent_live", runId, ...who, employeeId: who.employeeId ?? null, working: true, steps: before?.shown.steps ?? [], file: before?.shown.file ?? null, files: before?.shown.files ?? [], says: "", actions: before?.shown.actions ?? [], updatedAt: "" },
+      shown: { type: "agent_live", runId, ...who, employeeId: who.employeeId ?? null, working: true, steps: before?.shown.steps ?? [], file: before?.shown.file ?? null, files: before?.shown.files ?? [], says: "", actions: before?.shown.actions ?? [], lines: before?.shown.lines ?? [], updatedAt: "" },
     };
     run.set(who.key, entry);
     this.send(entry);
@@ -116,6 +157,8 @@ export class LiveFeed {
     if (e.text) {
       if (s.key === "plan") {
         const steps = stepsInPlan(e.text);
+        const lines = planInWords(e.text);
+        if (lines.length) s.lines = lines.slice(-80).map((x) => redactSecrets(x).slice(0, 600));
         if (steps.length) s.steps = steps.map((x) => redactSecrets(x).slice(0, 160));
       } else {
         const file = fileInReply(e.text);

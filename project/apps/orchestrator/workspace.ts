@@ -285,6 +285,10 @@ function buildUnifiedDiff(relPath: string, before: string, after: string): {
   for (let i = endA + 1; i <= ctxEnd; i++) {
     out.push(` ${aLines[i]}`);
   }
+  // Where the change sits, so that a reader and a reviewer can name the right line.
+  const same = start - ctxStart + Math.max(0, ctxEnd - endA);
+  const at = (count: number) => `${count ? ctxStart + 1 : ctxStart},${count}`;
+  if (addedLines + removedLines > 0) out.splice(2, 0, `@@ -${at(same + removedLines)} +${at(same + addedLines)} @@`);
   return { diffText: redactSecrets(out.join("\n")), addedLines, removedLines };
 }
 

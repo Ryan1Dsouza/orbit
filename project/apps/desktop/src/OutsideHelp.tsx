@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { errorText, type ProjectRun, type WorkerCall } from "./projectTypes";
+import { plainFile } from "./CodeView";
+import { FileBrowser } from "./Workbench";
 import type { StoredReviewFinding, StoredReviewShare } from "./types";
 
 export const CLAUDE_MESSAGE = "Use the relay-reviewer tools to list pending Relay reviews, review the newest one, and submit your findings.";
@@ -75,7 +77,8 @@ export function TeamReview({ review, name, builtPart, open, busy, onFix }: {
 }
 
 /** A second opinion on one finished change. Claude Desktop reads it and answers; it cannot edit anything. */
-export function ClaudeReview({ call, projectRoot, workflowId, goal, diff, busy = false, onFix, onSetUp }: {
+export function ClaudeReview({ call, projectRoot, workflowId, goal, diff, busy = false, fixer = "the team", onFix, onSetUp }: {
+  /** Who the problems go back to. */ fixer?: string;
   call: WorkerCall; projectRoot: string; workflowId: string; goal: string; diff: string; busy?: boolean;
   /** Sends the problems back to the team. Without it they are only shown. */
   onFix?: (problems: string) => void;
@@ -158,7 +161,7 @@ export function ClaudeReview({ call, projectRoot, workflowId, goal, diff, busy =
       {waiting && !opened && <CopyMessage text={CLAUDE_MESSAGE} />}
       {current && problems.length > 0 && <ProblemList problems={problems} />}
       {current && toFix.length > 0 && onFix && (
-        <button type="button" className="btn btn-primary" disabled={busy} onClick={() => onFix(toFix.map((p) => `${p.file ? `${p.file}${p.line ? `:${p.line}` : ""}: ` : ""}${p.message}`).join(" "))}>Ask the team to fix {toFix.length === 1 ? "it" : "them"}</button>
+        <button type="button" className="btn btn-primary" disabled={busy} onClick={() => onFix(toFix.map((p) => `${p.file ? `${p.file}${p.line ? `:${p.line}` : ""}: ` : ""}${p.message}`).join("\n"))}>Ask {fixer} to fix {toFix.length === 1 ? "it" : "them"}</button>
       )}
       {text.length > SHARE_LIMIT && !current && <p className="hint">This change is large, so Claude sees the first part. Style files are left out first.</p>}
       {error && <div className="notice notice-err" role="alert">{error}</div>}
@@ -170,7 +173,9 @@ export interface EditorShare { id: string; workflowId: string; title: string; st
 export interface EditorProposal { id: string; shareId: string; clientName: string; summary: string; proposedFiles: { relPath: string }[]; status: string }
 
 /** Work that an app outside Relay is doing or has sent back. Shows nothing when there is none. */
-export function EditorWork<P extends EditorProposal>({ shares, runs, proposals, onReview, onStop, onRemove }: {
+export function EditorWork<P extends EditorProposal>({ call, live, openId, shares, runs, proposals, onReview, onStop, onRemove }: {
+  call: WorkerCall; /** Code being written, by share. */ live: Record<string, Record<string, string>>;
+  /** The proposal that is open below. */ openId: string | null;
   shares: readonly EditorShare[]; runs: Record<string, { state: string; detail: string }>; proposals: readonly P[];
   onReview: (p: P) => void; onStop: (s: EditorShare) => void; onRemove: (s: EditorShare) => void;
 }) {
@@ -191,10 +196,14 @@ export function EditorWork<P extends EditorProposal>({ shares, runs, proposals, 
                 {p && <p className="helper-files">{p.proposedFiles.slice(0, 6).map((f) => <code key={f.relPath}>{f.relPath}</code>)}{files > 6 && ` and ${files - 6} more`}</p>}
               </div>
               <span className="helper-actions">
-                {p ? <button type="button" className="btn btn-primary" onClick={() => onReview(p)}>Check the changes</button> : !run && <CopyMessage text={EDITOR_MESSAGE} />}
+                {p ? <button type="button" className="btn btn-primary" disabled={openId === p.id} onClick={() => onReview(p)}>{openId === p.id ? "Shown below" : "Check the changes"}</button> : !run && <CopyMessage text={EDITOR_MESSAGE} />}
                 {run?.state === "running" ? <button type="button" className="btn btn-ghost" onClick={() => onStop(s)}>Stop</button> : <button type="button" className="btn btn-ghost" onClick={() => onRemove(s)}>Remove</button>}
               </span>
             </div>
+            {!p && run?.state === "running" && Object.keys(live[s.id] ?? {}).length > 0 && (
+              <FileBrowser call={call} root={s.projectRoot} version={s.id} writing={Object.keys(live[s.id]!).at(-1)!}
+                changes={Object.entries(live[s.id]!).map(([path, text], i, all) => ({ path, state: i === all.length - 1 ? "writing" as const : "checking" as const, code: plainFile(path, text) }))} />
+            )}
           </section>
         );
       })}

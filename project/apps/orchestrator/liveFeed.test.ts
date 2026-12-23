@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fileInReply, LiveFeed, stepsInPlan, type AgentLive } from "./liveFeed.js";
+import { fileInReply, LiveFeed, planInWords, stepsInPlan, type AgentLive } from "./liveFeed.js";
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -12,6 +12,13 @@ describe("live feed", () => {
 
   it("reads finished task titles from half a plan", () => {
     expect(stepsInPlan('{"contracts":[{"title":"API"}],"tasks":[{"id":"a","title":"Build \\"it\\""},{"id":"b","title":"Test i')).toEqual(['Build "it"']);
+  });
+
+  it("puts half a plan into words", () => {
+    expect(planInWords('{"objective":"A portfolio","stack":[{"part":"Page","choice":"Plain HTML","reason":"nothing to install"}],"decisions":["One page","Dark mode"],"contracts":[{"title":"x","items":[{"name":"GET /a"}]}],"tasks":[{"title":"Build it","description":"Three sec')).toEqual([
+      "Goal: A portfolio", "Use Plain HTML for page", "  because nothing to install", "Decision: One page", "Decision: Dark mode", "Connection: GET /a", "Step: Build it", "  Three sec",
+    ]);
+    expect(planInWords('{"userInterface":true')).toEqual([]);
   });
 
   it("sends few, complete and redacted pictures, and ignores an agent that was replaced", async () => {

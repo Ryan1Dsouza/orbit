@@ -40,6 +40,12 @@ function modelOf(id: string | null | undefined): { name: string; place: string }
   return { name: id.slice(cut + 1), place: provider === "ollama" ? "on this computer" : provider === "custom-openai" ? "your endpoint" : provider };
 }
 
+/** Turns the long list of who was passed over into the one thing the reader can act on. */
+function nobody(reason: string): string {
+  const pinned = /is pinned to ([^\s]+)/.exec(reason)?.[1];
+  return pinned ? `You chose ${modelOf(pinned)?.name ?? pinned} for this kind of work, and it is not available.` : "";
+}
+
 /** One project run, from the proposed plan to the merged result. Everything shown is read from the worker. */
 export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; runId: string | null; onSelect: (runId: string | null) => void; onMerged: () => void; onSetUpClaude: () => void }) {
   const { call, projectRoot, runId, onSelect, onMerged, onSetUpClaude } = props;
@@ -230,14 +236,31 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
         ))}
       </div>}
 
-      {proposing && plan && <PlanReady plan={plan} edited={draft !== null} degraded={run.planSource === "degraded"} busy={busy} modelName={(id) => modelOf(id)?.name ?? "Relay picks the model"} onApprove={approve} onDetails={() => board.current?.scrollIntoView({ block: "start" })} />}
+      {proposing && plan && <PlanReady plan={plan} edited={draft !== null} degraded={run.planSource === "degraded"} busy={busy} modelName={(id) => modelOf(id)?.name ?? "Relay picks the model"} chosen={(id) => (run.tasks[id] ? { employeeId: run.tasks[id]!.employeeId, reason: nobody(run.tasks[id]!.selectionReason) } : null)} onApprove={approve} onDetails={() => board.current?.scrollIntoView({ block: "start" })} />}
+      {run.status === "awaiting_merge_approval" && <div className="notice notice-ok" role="status">{run.summary}</div>}
+      {run.review && !isWorking(run.status) && (
+        <TeamReview review={run.review} name={modelOf(run.review.employeeId)?.name ?? run.review.employeeId} builtPart={builders.includes(run.review.employeeId)}
+          open={run.status === "awaiting_merge_approval" ? stillOpen.length : 0} busy={busy}
+          onFix={() => void act(() => call("project.resume", { runId, requirement: `Fix these problems found in review: ${stillOpen.map((f) => `${f.file}: ${f.problem}`).join(" ")}`.slice(0, 2_000) }))} />
+      )}
+      {run.status === "awaiting_merge_approval" && diff && (
+        <ClaudeReview call={call} projectRoot={run.projectRoot} workflowId={runId} goal={run.goal} diff={diff} busy={busy} onSetUp={onSetUpClaude}
+          onFix={(problems) => void act(() => call("project.resume", { runId, requirement: `Fix these problems found in review: ${problems}`.slice(0, 2_000) }))} />
+      )}
+      {run.status === "awaiting_merge_approval" && (
+        <button type="button" className={stillOpen.length ? "btn" : "btn btn-primary"} disabled={busy} onClick={() => void act(async () => {
+          const res = await call<{ status: string; message: string }>("project.merge", { runId, humanApproved: true, acceptFindings: stillOpen.length > 0 });
+          if (res.status !== "applied" && res.status !== "already_merged") throw new Error(res.message);
+          onMerged();
+        })}>{stillOpen.length ? "Merge anyway" : "Approve and merge into my project"}</button>
+      )}
       {plan && <Workbench key={run.runId} call={call} run={run} tasks={plan.tasks} launch={plan.launch} agents={agents} seen={seen} diff={diff} />}
-      {(!proposing || run.planSource === "degraded") && <div className={`notice ${RUN_NOTICE[run.status] ?? ""}`} role="status">
+      {((!proposing && run.status !== "awaiting_merge_approval") || run.planSource === "degraded") && <div className={`notice ${RUN_NOTICE[run.status] ?? ""}`} role="status">
         <strong className="sentence">{words(run.status)}.</strong> {run.summary}
         {run.planSource === "degraded" && <div><strong>This is not a real plan.</strong> {run.planNotes[0]}</div>}
       </div>}
       {error && <div className="notice notice-err" role="alert">{error}</div>}
-      <LiveTerminal nameOf={(who) => {
+      <LiveTerminal agents={Object.values(agents).filter((a) => a.working && isWorking(run.status))} nameOf={(who) => {
         if (who === "brain") return "Planner";
         if (who === "relay") return "Relay";
         if (who === "user") return "You";
@@ -371,22 +394,6 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
           {!run.review && <div className="hint">No review was completed.</div>}
           {run.includedFiles.length > 0 && <div className="hint">Files: <code>{run.includedFiles.join(", ")}</code></div>}
         </div>
-      )}
-      {run.review && !isWorking(run.status) && (
-        <TeamReview review={run.review} name={modelOf(run.review.employeeId)?.name ?? run.review.employeeId} builtPart={builders.includes(run.review.employeeId)}
-          open={run.status === "awaiting_merge_approval" ? stillOpen.length : 0} busy={busy}
-          onFix={() => void act(() => call("project.resume", { runId, requirement: `Fix these problems found in review: ${stillOpen.map((f) => `${f.file}: ${f.problem}`).join(" ")}`.slice(0, 2_000) }))} />
-      )}
-      {run.status === "awaiting_merge_approval" && diff && (
-        <ClaudeReview call={call} projectRoot={run.projectRoot} workflowId={runId} goal={run.goal} diff={diff} busy={busy} onSetUp={onSetUpClaude}
-          onFix={(problems) => void act(() => call("project.resume", { runId, requirement: `Fix these problems found in review: ${problems}`.slice(0, 2_000) }))} />
-      )}
-      {run.status === "awaiting_merge_approval" && (
-        <button type="button" className={stillOpen.length ? "btn" : "btn btn-primary"} disabled={busy} onClick={() => void act(async () => {
-          const res = await call<{ status: string; message: string }>("project.merge", { runId, humanApproved: true, acceptFindings: stillOpen.length > 0 });
-          if (res.status !== "applied" && res.status !== "already_merged") throw new Error(res.message);
-          onMerged();
-        })}>{stillOpen.length ? "Merge anyway" : "Approve and merge into my project"}</button>
       )}
       {run.status === "completed" && (
         <div className="notice notice-ok">

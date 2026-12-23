@@ -56,6 +56,8 @@ const TaskDraftSchema = z.object({
 
 export const PlanDraftSchema = z.object({
   objective: z.string(),
+  /** The technology choices. Older plans and files may lack them. */
+  stack: z.array(z.object({ part: z.string(), choice: z.string(), reason: z.string() })).optional(),
   decisions: z.array(z.string()),
   contracts: z.array(ContractDraftSchema),
   tasks: z.array(TaskDraftSchema),
@@ -89,6 +91,7 @@ export interface PlanTask {
 
 export interface ProjectPlan {
   objective: string;
+  stack: { part: string; choice: string; reason: string }[];
   decisions: string[];
   contracts: Contract[];
   tasks: PlanTask[];
@@ -286,6 +289,14 @@ function keepNamedFiles(raw: PlanDraft, goal: string, exists: (file: string) => 
   return swap(raw) as PlanDraft;
 }
 
+/** Files that no text model can write. */
+const MADE_LATER = /\.(?:db|sqlite3?|png|jpe?g|gif|webp|ico|pdf|zip|woff2?|mp[34])$/i;
+
+/** The goal describes something people look at, not a tool for programs or a terminal. */
+export const wantsPage = (goal: string) =>
+  /\b(?:web ?(?:site|page|app)|site|landing page|home ?page|portfolio|dashboard|page|app|game)\b/i.test(goal) &&
+  !/\b(?:api|cli|command[- ]line|terminal|console|script|library|module|function|bot|backend|server|android|ios)\b/i.test(goal);
+
 export function validatePlan(
   raw: unknown,
   env: {
@@ -303,6 +314,8 @@ export function validatePlan(
     hasTypeScript?: boolean;
     /** Whether the project already has this file. Existing files are never moved. */
     hasFile?: (file: string) => boolean;
+    /** False when the project has no page yet. */
+    hasPage?: boolean;
   },
 ): PlanCheck {
   const errors: string[] = [];
@@ -331,6 +344,13 @@ export function validatePlan(
     owner.files.push(file);
     owner.description += ` Also write ${file}, as the goal describes.`;
     adjustments.push(`${file} was added to "${owner.id}", because the goal asks for it.`);
+  }
+  if (env.goal && env.hasPage === false && wantsPage(env.goal) && draft.tasks.length > 0 && !draft.tasks.some((t) => t.files.some((f) => /\.html$/i.test(f) || /^(?:public|src|web|app)\/\*/i.test(f)))) {
+    if (!env.settleOverlaps) errors.push("People will open this in a browser, but no task writes a page. Add an .html file with its style and script, and drop server code the goal does not need.");
+    else {
+      ownerForNew(draft.tasks, "index.html")!.files.push(draft.launch?.trim() ? "public/index.html" : "index.html");
+      adjustments.push("A page was added, because the goal is something people open in a browser.");
+    }
   }
   if (!draft.objective.trim()) errors.push("The plan has no objective.");
   const limit = Math.min(env.maxTasks ?? MAX_PLAN_TASKS, MAX_PLAN_TASKS);
@@ -371,7 +391,8 @@ export function validatePlan(
     const files: string[] = [];
     for (const f of t.files) {
       const clean = cleanPath(f);
-      if (!clean) errors.push(`Task "${id}" names an invalid or protected path: "${f}".`);
+      if (clean && MADE_LATER.test(clean)) adjustments.push(`${clean} was taken off the list: a program makes it, nobody writes it by hand.`);
+      else if (!clean) errors.push(`Task "${id}" names an invalid or protected path: "${f}".`);
       else if (!env.hasTypeScript && /\.[cm]?tsx?$/i.test(clean)) errors.push(`Task "${id}" uses TypeScript (${clean}), which this project does not have. Use .mjs, or .js for browser code.`);
       else if (!files.includes(clean)) files.push(clean);
     }
@@ -498,6 +519,7 @@ export function validatePlan(
   return {
     plan: {
       objective: draft.objective.trim(),
+      stack: (draft.stack ?? []).filter((x) => x.choice.trim()).slice(0, 6).map((x) => ({ part: x.part.trim(), choice: x.choice.trim(), reason: x.reason.trim() })),
       decisions: draft.decisions.map((d) => d.trim()).filter(Boolean).slice(0, 12),
       contracts,
       tasks,
