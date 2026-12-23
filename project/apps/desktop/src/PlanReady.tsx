@@ -6,7 +6,8 @@ export function PlanReady({ plan, edited, degraded, busy, modelName, onApprove, 
   plan: ProjectPlan; edited: boolean; degraded: boolean; busy: boolean; modelName: (id: string | null | undefined) => string; onApprove: () => void; onDetails: () => void;
 }) {
   const card = useRef<HTMLDivElement>(null);
-  useEffect(() => card.current?.scrollIntoView({ block: "start" }), []);
+  // In braces: newer browsers return a promise here, which React would try to call as cleanup and crash the page.
+  useEffect(() => { card.current?.scrollIntoView({ block: "start" }); }, []);
   const title = (id: string) => plan.tasks.find((t) => t.id === id)?.title ?? id;
   return (
     <div ref={card} className="plan-ready" role="status">

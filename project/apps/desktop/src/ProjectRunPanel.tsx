@@ -50,6 +50,7 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
   const [requirement, setRequirement] = useState("");
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [diff, setDiff] = useState("");
+  const [opened, setOpened] = useState<string | null>(null);
   const [picked, setPicked] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -77,6 +78,7 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
     setMessages([]);
     setDraft(null);
     setDiff("");
+    setOpened(null);
     setPicked(null);
     setError(null);
     void refresh();
@@ -346,6 +348,15 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
           if (res.status !== "applied" && res.status !== "already_merged") throw new Error(res.message);
           onMerged();
         })}>Approve and merge into my project</button>
+      )}
+      {run.status === "completed" && (
+        <div className="notice notice-ok">
+          <div className="run-row">
+            <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void act(async () => setOpened((await call<{ url: string }>("project.open", { runId })).url))}>Open project</button>
+            <span>Your files are in <code>{run.projectRoot}</code></span>
+          </div>
+          {opened && <div>Opened in your browser: <code>{opened}</code> <button type="button" className="btn btn-ghost" onClick={() => void navigator.clipboard.writeText(opened)}>Copy link</button> It works while Relay is open.</div>}
+        </div>
       )}
       {run.status === "completed" && run.plan?.launch && (
         <div className="notice notice-ok">To start it, open a terminal in <code>{run.projectRoot}</code> and run <code>{run.plan.launch}</code>. The port is 3000 unless the program says otherwise; set <code>PORT</code> to change it.</div>

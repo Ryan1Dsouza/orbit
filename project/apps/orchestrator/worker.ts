@@ -9,6 +9,8 @@ import {
 } from "./connectors.js";
 import { probeAntigravityAcp } from "./acpAdapter.js";
 import { AcpClientManager } from "./acpClient.js";
+import type { AgySetup } from "./agySetup.js";
+import type { AcpDispatcher } from "./antigravityWorker.js";
 import { openClaudeReviewChat } from "./claudeDesktop.js";
 import { IdeAutoRunner } from "./ideAutoRun.js";
 import { buildAdapterMatrix } from "./adapters.js";
@@ -116,6 +118,9 @@ export interface WorkerHandlerOptions {
   ollamaRunner?: OllamaRunner;
   teamOptions?: TeamRunnerOptions;
   store?: RelayStore;
+  /** Test seams for Antigravity. */
+  acp?: AcpDispatcher;
+  agySetup?: AgySetup;
   dbPath?: string;
   onNotification?: (note: JsonRpcNotification) => void;
   onShutdownRequested?: () => void;
@@ -264,6 +269,8 @@ export function createWorkerHandler(options: WorkerHandlerOptions = {}) {
       orchestrator: teamOrchestrator,
       opencodeRunner: options.teamOptions?.opencodeRunner ?? runner,
       externalCliRunner: options.teamOptions?.externalCliRunner ?? externalCliRunner,
+      acp: options.acp ?? acpManager,
+      agySetup: options.agySetup,
       fetchFn: options.teamOptions?.fetchFn ?? options.ollamaOptions?.fetchFn,
       ollamaBaseUrl: options.teamOptions?.ollamaBaseUrl ?? options.ollamaOptions?.baseUrl,
       loaderOptions: options.teamOptions?.loaderOptions,
@@ -373,6 +380,7 @@ export function createWorkerHandler(options: WorkerHandlerOptions = {}) {
     teamOrchestrator.cancelAll();
     parallelRunner.cancelAll();
     projectServices?.runner.interruptAll();
+    projectServices?.previews.closeAll();
   };
 
   const handleSyncRequest = (
@@ -1548,7 +1556,7 @@ export function createWorkerHandler(options: WorkerHandlerOptions = {}) {
     }
 
     try {
-      if (/^(?:project|employees|brain|keys)\./.test(parsed.method)) {
+      if (/^(?:project|employees|brain|keys|agy)\./.test(parsed.method)) {
         const services = getProjectServices();
         if (services.handles(parsed.method)) {
           return successResponse(parsed.id, await services.handle(parsed.method, parsed.params));

@@ -2,6 +2,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { z } from "zod";
+import { AgySetup, type AgyStatus } from "./agySetup.js";
+import { antigravityEmployees, antigravityHealth, runAntigravity, type AcpDispatcher } from "./antigravityWorker.js";
 import { Brain, MAX_ANSWER_SECONDS, routeId, type ModelCall, type ModelRoute } from "./brain.js";
 import { EmployeeRegistry, type HealthProbe } from "./employees.js";
 import { discoverAgents } from "./discovery.js";
@@ -9,6 +11,8 @@ import { cliStatus, type ExternalCliRunner } from "./externalCliRunner.js";
 import { classifyFailure } from "./failures.js";
 import { DEFAULT_OLLAMA_BASE_URL, PREFERRED_OLLAMA_MODEL, probeOllama, type FetchLike } from "./ollama.js";
 import type { OpenCodeRunner } from "./opencode.js";
+import { openLink } from "./openLink.js";
+import { ProjectPreviews } from "./projectPreview.js";
 import { ProjectRunner } from "./projectRun.js";
 import type { RelayStore, TeamBusMessage } from "./store.js";
 import {
@@ -40,6 +44,8 @@ export interface ProjectServicesOptions {
   orchestrator: TeamOrchestrator;
   opencodeRunner: OpenCodeRunner;
   externalCliRunner: ExternalCliRunner;
+  acp: AcpDispatcher;
+  agySetup?: AgySetup;
   fetchFn?: FetchLike;
   ollamaBaseUrl?: string;
   loaderOptions?: ScopedKeyLoaderOptions;
@@ -86,8 +92,16 @@ export function createProjectServices(o: ProjectServicesOptions) {
       .filter((p): p is "codex" | "claude-code" => p === "codex" || p === "claude-code");
   };
 
+  const agy = o.agySetup ?? new AgySetup();
+  let agySeen: { at: number; status: Promise<AgyStatus> } | null = null;
+  /** Employees are listed before every task, so the answer is kept for a minute. */
+  const agyStatus = (fresh = false) => {
+    if (fresh || !agySeen || Date.now() - agySeen.at > 60_000) agySeen = { at: Date.now(), status: agy.status() };
+    return agySeen.status;
+  };
+
   const call: ModelCall = (req) =>
-    callSingleTarget({
+    req.route.provider === "antigravity" ? runAntigravity(o.acp, o.store, req) : callSingleTarget({
       target: RouteSchema.parse({ provider: req.route.provider, modelId: req.route.modelId }),
       system: req.system,
       user: req.user,
@@ -109,6 +123,12 @@ export function createProjectServices(o: ProjectServicesOptions) {
     });
 
   const probe: HealthProbe = async (employees) => {
+    const inAgy = employees.filter((e) => e.provider === "antigravity");
+    const seen = inAgy.length ? await agyStatus() : null;
+    const others = await probeModels(employees);
+    return new Map([...others, ...inAgy.map((e) => [e.id, antigravityHealth(seen!, e.modelId)] as const)]);
+  };
+  const probeModels: HealthProbe = async (employees) => {
     const targets = employees.flatMap((e) => {
       const r = RouteSchema.safeParse({ provider: e.provider, modelId: e.modelId });
       return r.success ? [r.data] : [];
@@ -250,6 +270,7 @@ export function createProjectServices(o: ProjectServicesOptions) {
     return { employeeId, results };
   };
 
+  const previews = new ProjectPreviews();
   const str = z.string().min(1);
   const run = z.object({ runId: str });
   const methods: Record<string, (p: unknown) => unknown> = {
@@ -284,6 +305,13 @@ export function createProjectServices(o: ProjectServicesOptions) {
       return runner.changeContract(q.runId, q.contractId, q.items, q.reason);
     },
     "project.diff": (p) => ({ diff: runner.diff(run.parse(p).runId) }),
+    // Runs only code the user has already approved and merged.
+    "project.open": async (p) => {
+      const s = runner.get(run.parse(p).runId);
+      if (s.status !== "completed") throw new Error("Approve and merge the work first, then open the project.");
+      const url = await previews.start(s.projectRoot, s.plan?.launch ?? null);
+      return { url, opened: openLink(url) };
+    },
     "project.merge": (p) => {
       const q = run.extend({ humanApproved: z.literal(true) }).parse(p);
       return runner.merge(q.runId);
@@ -293,6 +321,17 @@ export function createProjectServices(o: ProjectServicesOptions) {
       const [codex, claude] = await Promise.all([cliStatus("codex"), cliStatus("claude-code")]);
       return { codex, "claude-code": claude };
     },
+    "agy.status": () => agyStatus(true),
+    /** Adds the account's models as Frontend developers. The user can change their role like anyone else's. */
+    "agy.join": async () => {
+      const s = await agyStatus(true);
+      if (!s.signedIn || !s.models.length) throw new Error("Sign in to Antigravity first.");
+      const known = new Map(registry.profiles().map((p) => [p.id, p]));
+      return { employees: antigravityEmployees(s.models).map((p) => registry.save(known.has(p.id) ? { ...known.get(p.id)!, enabled: true } : p)) };
+    },
+    // Both run in the background; agy.status shows how they are going.
+    "agy.install": () => ({ started: agy.install().started }),
+    "agy.login": () => ({ started: agy.login().started }),
     "employees.save": (p) => registry.save(z.object({ employee: z.unknown() }).parse(p).employee),
     "employees.remove": (p) => ({ removed: registry.remove(z.object({ id: str }).parse(p).id) }),
     "employees.settings": (p) =>
@@ -353,6 +392,7 @@ export function createProjectServices(o: ProjectServicesOptions) {
 
   return {
     runner,
+    previews,
     registry,
     handles: (method: string) => Object.hasOwn(methods, method),
     handle: async (method: string, params: unknown): Promise<unknown> => {

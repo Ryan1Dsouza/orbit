@@ -57,7 +57,7 @@ export interface ExternalCliResult {
 
 const SAFE_MODEL_RE = /^[a-zA-Z0-9._:/-]+$/;
 
-function buildSafeCliEnv(): NodeJS.ProcessEnv {
+export function buildSafeCliEnv(): NodeJS.ProcessEnv {
   const allow = [
     "PATH",
     "SystemRoot",

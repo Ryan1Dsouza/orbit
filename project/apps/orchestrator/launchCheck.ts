@@ -15,7 +15,7 @@ export interface LaunchCheck {
   detail: string;
 }
 
-function freePort(): Promise<number> {
+export function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
     srv.once("error", reject);
@@ -26,7 +26,7 @@ function freePort(): Promise<number> {
   });
 }
 
-function listening(port: number): Promise<boolean> {
+export function listening(port: number): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = net.connect({ host: "127.0.0.1", port, timeout: 1_000 });
     const done = (open: boolean) => {
@@ -73,7 +73,7 @@ function request(port: number, method: string, url: string): Promise<number | nu
 }
 
 /** `npm start` is only followed when it is itself `node <file>`; nothing goes through a shell. */
-function entryFile(root: string, command: string): string | null {
+export function entryFile(root: string, command: string): string | null {
   const m = /^node (.+)$/.exec(command);
   if (m) return m[1]!;
   try {

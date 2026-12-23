@@ -209,7 +209,7 @@ export function EmployeesPanel({ call, inTauri, onAddEndpoint }: { call: WorkerC
                 else await load();
               }} />
             )}
-            {hasSetup(e) && <ToolSetup employee={e} allowPaid={settings.allowPaid} inTauri={inTauri} call={call} onTurnOn={() => save(e, { enabled: true })} />}
+            {hasSetup(e) && <ToolSetup employee={e} allowPaid={settings.allowPaid} inTauri={inTauri} call={call} onTurnOn={() => save(e, { enabled: true })} joined={employees.some((x) => x.provider === "antigravity" && x.connection === "autonomous" && x.enabled)} onJoined={async () => { await load(); }} />}
             {e.connection === "autonomous" && (
               <details>
                 <summary>Roles and options</summary>

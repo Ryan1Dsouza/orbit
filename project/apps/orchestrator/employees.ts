@@ -79,7 +79,7 @@ export interface Selection {
   ranked: { id: string; score: number; why: string }[];
 }
 
-function profile(p: Partial<EmployeeProfile> & Pick<EmployeeProfile, "provider" | "modelId" | "label">): EmployeeProfile {
+export function profile(p: Partial<EmployeeProfile> & Pick<EmployeeProfile, "provider" | "modelId" | "label">): EmployeeProfile {
   return {
     id: routeId(p),
     connection: "autonomous",
@@ -273,13 +273,14 @@ export class EmployeeRegistry {
         const load = this.working.get(e.id)?.size ?? 0;
         const score =
           rate * 100 - repairs * 5 - slow - load * 4 - (e.priority - 1) * 2 -
-          (e.state === "unverified" ? 10 : 0) + (task.employeeId === e.id ? 15 : 0) - (options.avoid?.has(e.id) ? 12 : 0);
+          (e.state === "unverified" ? 10 : 0) + (task.employeeId === e.id ? 15 : 0) + (e.roles.includes(task.role) ? 40 : 0) - (options.avoid?.has(e.id) ? 12 : 0);
         const why = [
           basis.length > 0
             ? `passed ${wins} of ${basis.length} ${similar.length > 0 ? `similar (${task.role} or ${language})` : "earlier"} tasks`
             : "no recorded results yet, so its ability is unknown",
           e.state === "unverified" ? "connection not verified" : "available",
           ...(task.employeeId === e.id ? ["recommended in the plan"] : []),
+          ...(e.roles.includes(task.role) ? [`chosen for ${task.role} work in your team`] : []),
           ...(pinned.includes(e) ? [`pinned to ${task.role}`] : []),
           `priority ${e.priority}`,
         ].join("; ");

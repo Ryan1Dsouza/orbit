@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { errorText, type Employee, type WorkerCall } from "./projectTypes";
 import type { ClaudeDesktopMcpStatus } from "./types";
 
@@ -12,7 +12,7 @@ const MCP: Record<string, { name: string; entry: string; reload: string; use: st
   "claude-desktop": { name: "Claude Desktop", entry: "relay-reviewer", reload: "Quit Claude Desktop fully, then open it again.", use: "Share a change on the Tasks page, then ask Claude Desktop to review what is waiting in Relay." },
   antigravity: { name: "Antigravity", entry: "relay-ide", reload: "In the agent panel, open MCP Servers and press Refresh.", use: "Share your goal on the Tasks page, then ask the agent in Antigravity to pick up the Relay task." },
 };
-export const hasSetup = (e: Employee) => e.provider in CLI || e.provider in MCP || e.provider === "opencode";
+export const hasSetup = (e: Employee) => e.provider in CLI || (e.provider in MCP && e.connection === "human_assisted") || e.provider === "opencode";
 
 function Copy({ text, label = "Copy" }: { text: string; label?: string }) {
   const [done, setDone] = useState(false);
@@ -20,9 +20,60 @@ function Copy({ text, label = "Copy" }: { text: string; label?: string }) {
 }
 const Command = ({ text }: { text: string }) => <span className="run-row"><code>{text}</code><Copy text={text} /></span>;
 
+interface AgyStatus {
+  installed: boolean; signedIn: boolean | null; account: string | null; models: { id: string; label: string }[]; canInstall: boolean;
+  step: { name: "install" | "login" | null; state: "idle" | "running" | "failed"; detail: string };
+}
+
+/** Installs Antigravity's command-line tool and signs in, without a terminal. */
+function AgyConnect({ call, inTauri, joined, onJoined }: { call: WorkerCall; inTauri: boolean; joined: boolean; onJoined: () => Promise<void> }) {
+  const [s, setS] = useState<AgyStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const load = () => call<AgyStatus>("agy.status").then((r) => { setS(r); setError(null); }).catch((err: unknown) => setError(errorText(err)));
+  useEffect(() => { if (inTauri) void load(); }, []);
+  const running = s?.step.state === "running";
+  useEffect(() => {
+    if (!running) return;
+    const t = setInterval(() => void load(), 3_000);
+    return () => clearInterval(t);
+  }, [running]);
+  const start = async (method: "agy.install" | "agy.login" | "agy.join") => {
+    setBusy(true);
+    try {
+      await call(method);
+      await (method === "agy.join" ? onJoined() : load());
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (!inTauri) return <p className="hint">Connect Antigravity in the Relay desktop app.</p>;
+  const names = [...new Set(s?.models.map((m) => m.label.replace(/ \(.*\)$/, "")) ?? [])];
+  return (
+    <div role="status">
+      {!s ? !error && <p>Checking…</p>
+        : running ? <p>{s.step.detail}</p>
+        : !s.installed ? (s.canInstall
+          ? <><p>Antigravity's tool is not installed. Relay can get it from Google and install it for your Windows user.</p><button type="button" className="btn btn-primary" disabled={busy} onClick={() => void start("agy.install")}>Install from Google</button></>
+          : <p>Install Antigravity's command-line tool from <code>antigravity.google/docs/getting-started</code>, then check again.</p>)
+        : !s.signedIn ? <><p>Installed. Sign in with the Google account whose plan you want to use.</p><button type="button" className="btn btn-primary" disabled={busy} onClick={() => void start("agy.login")}>Sign in with Google</button></>
+        : <p>Connected{s.account ? <> as <strong>{s.account}</strong></> : ""}. {names.length ? `Models: ${names.join(", ")}.` : "Its models could not be listed."} Work uses this account's plan.</p>}
+      {s?.signedIn && names.length > 0 && !running && (joined ? <p>They are on your team as Frontend developers. Change that under each model's "Roles and options".</p>
+        : <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void start("agy.join")}>Add to my team</button>)}
+      {s?.step.state === "failed" && <div className="notice notice-warn" role="alert">{s.step.detail}</div>}
+      {error && <div className="notice notice-warn" role="alert">{error}</div>}
+      {!running && <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => void load()}>Check again</button>}
+    </div>
+  );
+}
+
 /** Explains how to connect a model that has no API key, and turns it on. */
-export function ToolSetup({ employee: e, allowPaid, inTauri, call, onTurnOn }: {
+export function ToolSetup({ employee: e, allowPaid, inTauri, call, onTurnOn, joined, onJoined }: {
   employee: Employee; allowPaid: boolean; inTauri: boolean; call: WorkerCall; onTurnOn: () => Promise<void>;
+  /** Antigravity only: whether its models are already employees. */
+  joined: boolean; onJoined: () => Promise<void>;
 }) {
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -97,6 +148,7 @@ export function ToolSetup({ employee: e, allowPaid, inTauri, call, onTurnOn }: {
       <button type="button" className="btn" aria-expanded={open} onClick={toggle}>Set up {app.name}</button>
       {open && (
         <div className="notice">
+          {e.provider === "antigravity" && <><AgyConnect call={call} inTauri={inTauri} joined={joined} onJoined={onJoined} /><strong>Or use the Antigravity editor</strong></>}
           {mcp ? (mcp.added
             ? <p>Relay is already in {app.name}'s settings. {app.use}</p>
             : <ol>

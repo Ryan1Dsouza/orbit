@@ -182,7 +182,7 @@ export function App() {
       window.scrollTo({ top: 0, behavior: "instant" });
     };
     document.documentElement.dataset.nav = back ? "back" : "forward";
-    if (document.startViewTransition) document.startViewTransition(change);
+    if (document.startViewTransition) document.startViewTransition(change).ready.catch(() => { }); // It is skipped while the window is hidden.
     else change();
   }, []);
   /** Whether Relay's helper answers: always in the desktop app, through the dev server in a browser. */
@@ -190,6 +190,7 @@ export function App() {
   const [scan, setScan] = useState<{ busy: boolean; note: string | null }>({ busy: false, note: null });
   const [teamVersion, setTeamVersion] = useState(0);
   const [browserNoteHidden, setBrowserNoteHidden] = useState(false);
+  const [showApps, setShowApps] = useState(false);
   const [showIntro, setShowIntro] = useState<boolean>(() => !isTauri());
   const [theme, setTheme] = useState<"light" | "dark">(() => {
     try {
@@ -2034,16 +2035,21 @@ export function App() {
 
   const latestReview = [...(runResult?.messages ?? [])].reverse().find((m) => m.role === "reviewer") ?? null;
 
+  // Before a project is open there is nothing to report, so the side panel stays out of the way.
+  const railOpen = Boolean(activeProject) || showApps || [...reviewShares, ...ideShares].some((s) => s.status === "pending");
+
   if (view === "landing") {
     return (
       <>
         {showIntro && <OrbitIntro onComplete={() => setShowIntro(false)} />}
         <LandingPage
-          inTauri={inTauri}
           theme={theme}
           onToggleTheme={toggleTheme}
           onReplayIntro={() => setShowIntro(true)}
-          onOpenWorkspace={(nextView) => setView(nextView ?? "tasks")}
+          onStart={(wanted) => {
+            if (wanted) setGoal(wanted);
+            setView("tasks");
+          }}
         />
       </>
     );
@@ -2057,18 +2063,20 @@ export function App() {
             type="button"
             className="brand"
             onClick={() => setView("landing")}
-            title="View Relay overview"
+            title="Back to the start page"
           >
             <span className="brand-mark">R</span>
             <span>Relay</span>
           </button>
 
-          <nav className="nav" aria-label="Primary">
+          <nav className="nav" aria-label="Primary" style={{ "--at": VIEW_ORDER.indexOf(view) - 1 } as React.CSSProperties}>
+            <span className="nav-pill" aria-hidden="true" />
             {([["tasks", "Tasks"], ["team", "Team"], ["history", "History"]] as Array<[ViewId, string]>).map(([id, label]) => (
               <button
                 key={id}
                 type="button"
                 className={`nav-item ${view === id ? "nav-item-active" : ""}`}
+                aria-current={view === id ? "page" : undefined}
                 onClick={() => setView(id)}
               >
                 {label}
@@ -2077,9 +2085,6 @@ export function App() {
           </nav>
 
           <div className="topbar-right">
-            <button type="button" className="btn btn-ghost" onClick={() => setView("landing")}>
-              Overview
-            </button>
             <button
               type="button"
               className="theme-toggle"
@@ -2117,30 +2122,16 @@ export function App() {
           <>
             <div className="project-bar" style={{ flexWrap: "wrap", gap: 8 }}>
               <div className="project-bar-left" style={{ flexWrap: "wrap", gap: 6, flex: "1 1 520px" }}>
-                <input
-                  className="input"
-                  style={{ flex: "1 1 260px", minWidth: 200, padding: "6px 10px", fontSize: 12.5 }}
-                  aria-label="Open project absolute path"
-                  value={openProjectInput}
-                  onChange={(e) => {
-                    setOpenProjectInput(e.target.value);
-                    if (openProjectError) setOpenProjectError(null);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !openProjectBusy) {
-                      void openProjectPath(openProjectInput);
-                    }
-                  }}
-                  placeholder="C:\path\to\project (absolute path)"
-                  disabled={!inTauri}
-                />
                 <button
                   type="button"
-                  className="btn btn-primary"
-                  onClick={() => void openProjectPath(openProjectInput)}
-                  disabled={!inTauri || openProjectBusy}
+                  className={activeProject ? "btn" : "btn btn-primary"}
+                  onClick={() => {
+                    setNewProjectError(null);
+                    setNewProjectModal((s) => !s);
+                  }}
+                  disabled={!inTauri}
                 >
-                  {openProjectBusy ? "Opening…" : "Open"}
+                  New project
                 </button>
                 <button
                   type="button"
@@ -2149,18 +2140,7 @@ export function App() {
                   disabled={!inTauri || pickerBusy !== null}
                   title={pickerBusy ? "Native folder dialog is already open (may be behind Relay)" : "Browse for an existing project folder"}
                 >
-                  {pickerBusy === "open" ? "Browsing…" : "Browse…"}
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => {
-                    setNewProjectError(null);
-                    setNewProjectModal((s) => !s);
-                  }}
-                  disabled={!inTauri}
-                >
-                  New project
+                  {pickerBusy === "open" ? "Browsing…" : "Open folder"}
                 </button>
                 {recentProjects.length > 0 && (
                   <select
@@ -2177,6 +2157,36 @@ export function App() {
                     ))}
                   </select>
                 )}
+                <details className="path-entry">
+                  <summary>Type a path</summary>
+                  <div>
+                <input
+                  className="input"
+                  style={{ flex: "1 1 260px", minWidth: 200, padding: "6px 10px", fontSize: 12.5 }}
+                  aria-label="Open project absolute path"
+                  value={openProjectInput}
+                  onChange={(e) => {
+                    setOpenProjectInput(e.target.value);
+                    if (openProjectError) setOpenProjectError(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !openProjectBusy) {
+                      void openProjectPath(openProjectInput);
+                    }
+                  }}
+                  placeholder="C:\path\to\project"
+                  disabled={!inTauri}
+                />
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void openProjectPath(openProjectInput)}
+                  disabled={!inTauri || openProjectBusy}
+                >
+                  {openProjectBusy ? "Opening…" : "Open"}
+                </button>
+                  </div>
+                </details>
               </div>
 
               <div className="project-bar-left">
@@ -2395,7 +2405,7 @@ export function App() {
               </div>
             )}
 
-            <div className="workspace-grid">
+            <div className={`workspace-grid ${railOpen ? "" : "workspace-solo"}`}>
               <div className="workspace-main">
                 {ptySessions.length > 0 && (
               <div className="section" style={{ marginBottom: 10 }}>
@@ -2438,8 +2448,8 @@ export function App() {
               <h1>What should your team build?</h1>
               <p>
                 {activeProject
-                  ? "Relay reads only scoped non-secret files, previews every diff before writing, and runs real project tests after you approve."
-                  : "Open or create a project folder above to build real files, or run a quick inline task right here."}
+                  ? "Describe it below. You approve the plan first, and the finished work before it reaches your project."
+                  : "Create a project or open a folder above, then describe what you want."}
               </p>
             </div>
 
@@ -2518,7 +2528,7 @@ export function App() {
               />
             )}
 
-            {!teamRunId && <div className="steps-strip" aria-label="Pipeline status">
+            {!teamRunId && (activeRunId || runResult) && <div className="steps-strip" aria-label="Pipeline status">
               {([
                 ["manager", "Brain", shortProviderName(teamConfig.manager.primary.provider)],
                 ["builder", "Builder", assistedBuilderLabel ? "IDE MCP" : shortProviderName(teamConfig.builder.primary.provider)],
@@ -2837,13 +2847,16 @@ export function App() {
                 )}
               </div>
 
-              <aside className="workspace-rail" aria-label="Workspace context">
-                <div className="rail-card">
+              {!railOpen && (
+                <p className="hint">
+                  Want Claude Desktop or your editor to help? <button type="button" className="link-btn" onClick={() => setShowApps(true)}>Show how</button>
+                </p>
+              )}
+              {railOpen && <aside className="workspace-rail" aria-label="Workspace context">
+                {activeProject && <div className="rail-card">
                   <div className="rail-title">
                     <span>This project</span>
-                    <span className={`badge ${activeProject ? "badge-ok" : ""}`}>
-                      {activeProject ? "Open" : "No folder open"}
-                    </span>
+                    <span className="badge badge-ok">Open</span>
                   </div>
                   <div className="rail-stat-grid">
                     <div className="rail-stat">
@@ -2866,11 +2879,9 @@ export function App() {
                     </div>
                   </div>
                   <div className="hint" style={{ fontSize: 12 }}>
-                    {activeProject
-                      ? "Nothing changes in this folder until you approve it."
-                      : "Open a folder to let the team work on real files."}
+                    Nothing changes in this folder until you approve it.
                   </div>
-                </div>
+                </div>}
 
                 {activeProject && projectScan && showFileTree && (
                   <div className="file-tree">
@@ -3036,7 +3047,7 @@ export function App() {
                     </div>
                   ))}
                 </div>
-              </aside>
+              </aside>}
             </div>
               </>
             )}

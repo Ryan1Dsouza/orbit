@@ -28,7 +28,8 @@ import {
 import { redactSecrets } from "./redact.js";
 import type { SessionSupervisor } from "./sessions.js";
 import type { RelayStore, TeamBusMessage } from "./store.js";
-import { checkFiles, describeTestFailure, parseWorkerReply, relevantFiles, replyRules, screenEdits, type WorkerReply } from "./workerReply.js";
+import { EDITS_IN_PLACE } from "./antigravityWorker.js";
+import { checkFiles, describeTestFailure, editRules, parseWorkerReply, relevantFiles, replyRules, screenEdits, type WorkerReply } from "./workerReply.js";
 import {
   committedFiles,
   createIsolatedWorktree,
@@ -1140,6 +1141,7 @@ export class ProjectRunner {
     const answered = s.questions.filter((q) => q.answer !== null && (q.taskId === task.id || q.answeredBy === "user")).slice(-5);
     const entry = /^node (.+)$/.exec(plan.launch ?? "")?.[1];
     const installed = /"(?:dependencies)"\s*:\s*\{\s*"/.test(readText(path.join(st.worktree!.worktreePath, "package.json")));
+    const inPlace = worker.tools.includes(EDITS_IN_PLACE);
     const system = `You are the ${role?.label ?? task.role} on a software team. Complete exactly one task.
 - Write only these files: ${task.files.join(", ")}. Relay rejects anything else.
 - Follow the contracts exactly: names, paths, fields, status codes. Teammates are building against them right now.
@@ -1150,9 +1152,9 @@ export class ProjectRunner {
 ${serverTestHelper(entry)}` : ""}${entry && task.files.includes(entry) && !installed ? `
 - With plain node:http, a request body arrives in pieces and must be awaited, and one route needs both its path and its method checked. These general helpers are correct; use them as they are:
 ${HTTP_HELPERS}` : ""}
-- Never write placeholders or leave parts out. Your whole reply must fit in about ${Math.floor(replyTokens(worker) / 13 / 50) * 50} lines, so write compact code without repetition.
+- Never write placeholders or leave parts out.${inPlace ? "" : ` Your whole reply must fit in about ${Math.floor(replyTokens(worker) / 13 / 50) * 50} lines, so write compact code without repetition.`}
 
-${replyRules(task.files)}`;
+${inPlace ? editRules : replyRules(task.files)}`;
     const user = [
       `PROJECT GOAL: ${s.goal}`,
       s.requirements.length ? `REQUIREMENTS ADDED BY THE USER (these override anything older):\n${s.requirements.map((r) => `- ${r}`).join("\n")}` : "",

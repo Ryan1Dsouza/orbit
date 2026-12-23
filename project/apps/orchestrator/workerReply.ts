@@ -24,15 +24,23 @@ export interface WorkerReply {
 
 const fenceFor = (file: string) => `\`\`\`${/\.(\w+)$/.exec(file)?.[1]?.replace(/^[cm]js$/, "js") ?? ""} path=${file}`;
 
-export const replyRules = (files: readonly string[]) => `Reply with every file you create or change, complete, each in its own fenced block. The first line of each block names the file, exactly like this:
-${(files.some((f) => !f.includes("*")) ? files.filter((f) => !f.includes("*")) : ["folder/file.mjs"]).map((f) => `${fenceFor(f)}\n...whole file...\n\`\`\``).join("\n")}
-You may also use these single-line messages outside code blocks:
+const messageRules = `You may also use these single-line messages outside code blocks:
 QUESTION: <one specific question>      (only if the contracts and files do not answer it)
 NEED_FILE: <path>                      (to read another project file)
 CONTRACT_CHANGE <contract id>: <what must change and why>
 DECISION: <an implementation decision teammates should know>
 BLOCKED: <what stops you>
 If you must have an answer before you can write anything, send only the message.`;
+
+/** For employees who work in the folder themselves. */
+export const editRules = `Your current folder is your own copy of the project. Create and change the files directly with your file tools.
+Do not run commands, install anything or use Git; Relay runs the tests. Do not repeat file contents in your reply.
+When you are done, reply with one or two sentences about what you built.
+${messageRules}`;
+
+export const replyRules = (files: readonly string[]) => `Reply with every file you create or change, complete, each in its own fenced block. The first line of each block names the file, exactly like this:
+${(files.some((f) => !f.includes("*")) ? files.filter((f) => !f.includes("*")) : ["folder/file.mjs"]).map((f) => `${fenceFor(f)}\n...whole file...\n\`\`\``).join("\n")}
+${messageRules}`;
 
 const LANGUAGE_FILES: Record<string, RegExp> = {
   html: /\.html?$/i, css: /\.css$/i, js: /\.[cm]?jsx?$/i, javascript: /\.[cm]?jsx?$/i, mjs: /\.[cm]?jsx?$/i,

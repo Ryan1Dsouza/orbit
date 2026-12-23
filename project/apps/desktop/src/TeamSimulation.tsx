@@ -77,7 +77,7 @@ export function TeamSimulation() {
         <div className={`sim-code ${flagged ? "is-flagged" : ""}`}>
           <p>discount.mjs</p>
           <pre>
-            <span className={coded ? "is-in" : ""}>{"export function finalTotal(total, discount) {"}</span>
+            <span className={coded ? "is-in" : ""}>{"export function toPay(total, discount) {"}</span>
             <span className={`${coded ? "is-in" : ""} ${flagged ? "is-bad" : fixed ? "is-good" : ""}`} key={fixed ? "fixed" : "first"}>
               {fixed ? "  return Math.max(0, total - discount);" : "  return total - discount;"}
             </span>

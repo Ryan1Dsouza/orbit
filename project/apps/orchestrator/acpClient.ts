@@ -29,6 +29,8 @@ export interface AcpRunRequest {
   /** Shown in History instead of the start of the prompt. */
   title?: string;
   timeoutMs?: number;
+  /** Lets the agent change files inside worktreePath. Commands and anything outside stay refused. */
+  editFiles?: boolean;
   /** Test seam ONLY — production uses probed `agy` binary with fixed argv ["acp"]. */
   executableOverride?: { command: string; args: string[] };
   onUpdate?: (ev: { type: "progress" | "chunk" | "permission_denied"; text: string }) => void;
@@ -242,7 +244,7 @@ export class AcpClientManager {
         };
       }
       command = probe.cliPath;
-      args = ["acp"];
+      args = req.editFiles ? ["acp", "--sandbox"] : ["acp"];
     }
 
     const timeoutMs = Math.min(Math.max(req.timeoutMs ?? 60_000, 1_500), 300_000);
@@ -347,6 +349,11 @@ export class AcpClientManager {
         const params = msg.params as { update?: { sessionUpdate?: string; type?: string; content?: { text?: string } } } | undefined;
         // Reasoning and tool updates also carry text; only the answer belongs in the output.
         const kind = params?.update?.sessionUpdate ?? params?.update?.type;
+        if (kind === "tool_call") {
+          const call = params!.update as { name?: unknown; title?: unknown; args?: Record<string, unknown> };
+          const target = Object.entries(call.args ?? {}).find(([k, v]) => /file|path/i.test(k) && typeof v === "string" && v.length < 400)?.[1];
+          req.onUpdate?.({ type: "progress", text: redactSecrets([call.name ?? call.title ?? "tool", target ? path.basename(String(target)) : ""].join(" ").trim()) });
+        }
         if (kind && kind !== "agent_message_chunk") return;
         const text = redactSecrets(String(params?.update?.content?.text ?? ""));
         if (text) {
@@ -497,6 +504,24 @@ export class AcpClientManager {
         return await finalize("failed", "ACP agent did not return a sessionId.");
       }
 
+      // Antigravity lists its models with the session and takes the choice in a call of its own.
+      const offered = (sessRes.models as { availableModels?: { modelId?: unknown }[] } | undefined)?.availableModels;
+      if (Array.isArray(offered)) {
+        availableModels = offered.flatMap((m) => (typeof m?.modelId === "string" ? [m.modelId] : []));
+        if (req.modelId) {
+          if (!availableModels.includes(req.modelId)) {
+            return await finalize("blocked_model", `Requested model "${req.modelId}" is not offered to this account (${availableModels.join(", ")}).`);
+          }
+          await callRpc("session/set_model", { sessionId: acpSessionId, modelId: req.modelId });
+        }
+      }
+
+      if (req.editFiles) {
+        const modes = (sessRes.modes as { availableModes?: { id?: unknown }[] } | undefined)?.availableModes ?? [];
+        if (!modes.some((m) => m?.id === "accept-edits")) return await finalize("failed", "This version of Antigravity cannot edit files for Relay. Update it and try again.");
+        await callRpc("session/set_mode", { sessionId: acpSessionId, modeId: "accept-edits" });
+      }
+
       // 3. ACP session/prompt (streams session/update chunks; denies unauthorized callbacks).
       await callRpc("session/prompt", {
         sessionId: acpSessionId,
@@ -504,7 +529,7 @@ export class AcpClientManager {
         prompt: [{ type: "text", text: redactSecrets(req.prompt) }],
       });
 
-      if (deniedRequests.length > 0 && !outputBuf.trim()) {
+      if (deniedRequests.length > 0 && !outputBuf.trim() && !req.editFiles) {
         return await finalize(
           "blocked_permission",
           `ACP requested disallowed permission(s): ${deniedRequests.join(", ")}.`,

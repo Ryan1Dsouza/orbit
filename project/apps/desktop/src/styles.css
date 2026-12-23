@@ -78,6 +78,7 @@
 
 html {
   scroll-behavior: smooth;
+  scrollbar-gutter: stable;
 }
 
 html,
@@ -187,9 +188,10 @@ textarea:focus-visible {
 }
 
 .nav {
-  display: flex;
-  align-items: center;
-  gap: 3px;
+  position: relative;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
   padding: 4px;
   border-radius: 12px;
   background: rgba(23, 22, 18, 0.04);
@@ -202,7 +204,20 @@ textarea:focus-visible {
   gap: 6px;
 }
 
+/* The highlight slides to the chosen page. */
+.nav-pill {
+  position: absolute;
+  inset: 4px auto 4px 4px;
+  width: calc((100% - 8px) / 3);
+  border-radius: 8px;
+  background: var(--surface);
+  box-shadow: var(--shadow-xs);
+  transform: translateX(calc(var(--at) * 100%));
+  transition: transform 280ms var(--ease-out);
+}
+
 .nav-item {
+  position: relative;
   appearance: none;
   border: none;
   background: transparent;
@@ -222,12 +237,17 @@ textarea:focus-visible {
   background: rgba(23, 22, 18, 0.04);
 }
 
-.nav-item-active {
+.nav-item-active,
+.nav-item-active:hover {
   color: var(--text);
-  background: var(--surface);
-  box-shadow: var(--shadow-xs);
-  font-weight: 600;
+  background: none;
 }
+
+.workspace-grid.workspace-solo { grid-template-columns: minmax(0, 1fr); }
+
+.path-entry { font-size: 12.5px; color: var(--text-secondary); }
+.path-entry summary { cursor: pointer; }
+.path-entry > div { display: flex; gap: 6px; margin-top: 8px; }
 
 .topbar-right {
   display: flex;
@@ -2116,9 +2136,8 @@ textarea:focus-visible {
 [data-theme="dark"] .nav {
   background: rgba(226, 224, 218, 0.06);
 }
-[data-theme="dark"] .nav-item-active {
+[data-theme="dark"] .nav-pill {
   background: #2b2f29;
-  color: var(--text);
 }
 
 @keyframes oiTwinkle {
