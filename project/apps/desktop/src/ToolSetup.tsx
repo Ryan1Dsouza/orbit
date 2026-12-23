@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { errorText, type Employee, type WorkerCall } from "./projectTypes";
 import type { ClaudeDesktopMcpStatus } from "./types";
 
@@ -9,8 +9,8 @@ const CLI: Record<string, { name: string; install: string; signIn: string; accou
   "claude-code": { name: "Claude Code", install: "npm install -g @anthropic-ai/claude-code", signIn: "claude auth login", account: "Claude" },
 };
 const MCP: Record<string, { name: string; entry: string; reload: string; use: string }> = {
-  "claude-desktop": { name: "Claude Desktop", entry: "relay-reviewer", reload: "Quit Claude Desktop fully, then open it again.", use: "Share a change on the Tasks page, then ask Claude Desktop to review what is waiting in Relay." },
-  antigravity: { name: "Antigravity", entry: "relay-ide", reload: "In the agent panel, open MCP Servers and press Refresh.", use: "Share your goal on the Tasks page, then ask the agent in Antigravity to pick up the Relay task." },
+  "claude-desktop": { name: "Claude Desktop", entry: "relay-reviewer", reload: "Quit Claude Desktop fully, then open it again.", use: "When your team has finished, press Ask Claude on the result." },
+  antigravity: { name: "Antigravity", entry: "relay-ide", reload: "In the agent panel, open MCP Servers and press Refresh.", use: "Type a goal on the Tasks page and send it to Antigravity from there." },
 };
 export const hasSetup = (e: Employee) => e.provider in CLI || (e.provider in MCP && e.connection === "human_assisted") || e.provider === "opencode";
 
@@ -60,7 +60,7 @@ function AgyConnect({ call, inTauri, joined, onJoined }: { call: WorkerCall; inT
           : <p>Install Antigravity's command-line tool from <code>antigravity.google/docs/getting-started</code>, then check again.</p>)
         : !s.signedIn ? <><p>Installed. Sign in with the Google account whose plan you want to use.</p><button type="button" className="btn btn-primary" disabled={busy} onClick={() => void start("agy.login")}>Sign in with Google</button></>
         : <p>Connected{s.account ? <> as <strong>{s.account}</strong></> : ""}. {names.length ? `Models: ${names.join(", ")}.` : "Its models could not be listed."} Work uses this account's plan.</p>}
-      {s?.signedIn && names.length > 0 && !running && (joined ? <p>They are on your team as Frontend developers. Change that under each model's "Roles and options".</p>
+      {s?.signedIn && names.length > 0 && !running && (joined ? <p>They are on your team: the first builds pages, the next also tests, reviews and fixes code that others could not. Change that under each model's "Roles and options".</p>
         : <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void start("agy.join")}>Add to my team</button>)}
       {s?.step.state === "failed" && <div className="notice notice-warn" role="alert">{s.step.detail}</div>}
       {error && <div className="notice notice-warn" role="alert">{error}</div>}
@@ -70,12 +70,14 @@ function AgyConnect({ call, inTauri, joined, onJoined }: { call: WorkerCall; inT
 }
 
 /** Explains how to connect a model that has no API key, and turns it on. */
-export function ToolSetup({ employee: e, allowPaid, inTauri, call, onTurnOn, joined, onJoined }: {
+export function ToolSetup({ employee: e, allowPaid, inTauri, call, onTurnOn, joined, onJoined, startOpen = false }: {
   employee: Employee; allowPaid: boolean; inTauri: boolean; call: WorkerCall; onTurnOn: () => Promise<void>;
   /** Antigravity only: whether its models are already employees. */
   joined: boolean; onJoined: () => Promise<void>;
+  startOpen?: boolean;
 }) {
   const [open, setOpen] = useState(false);
+  const box = useRef<HTMLDivElement>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [cli, setCli] = useState<CliStatus | null>(null);
@@ -109,6 +111,13 @@ export function ToolSetup({ employee: e, allowPaid, inTauri, call, onTurnOn, joi
     if (!open) void check();
     setOpen(!open);
   };
+  // Another page sent the user here to connect this app.
+  useEffect(() => {
+    if (!startOpen) return;
+    setOpen(true);
+    void check();
+    box.current?.scrollIntoView({ block: "center" });
+  }, [startOpen]);
   const problem = error && <div className="notice notice-warn" role="alert">{error}</div>;
 
   if (e.provider === "opencode") {
@@ -144,7 +153,7 @@ export function ToolSetup({ employee: e, allowPaid, inTauri, call, onTurnOn, joi
   }
   if (!app) return null;
   return (
-    <div>
+    <div ref={box}>
       <button type="button" className="btn" aria-expanded={open} onClick={toggle}>Set up {app.name}</button>
       {open && (
         <div className="notice">

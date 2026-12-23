@@ -44,8 +44,9 @@ import {
   type ApprovedRunnerSpec,
   type FolderPickerKind,
 } from "./projectGuard";
-import { ConnectHelp } from "./ConnectHelp";
+import { ClaudeReview, EditorWork } from "./OutsideHelp";
 import { EmployeesPanel } from "./EmployeesPanel";
+import { FirstRun } from "./FirstRun";
 import { EndpointSettings } from "./EndpointSettings";
 import { ProjectRunPanel } from "./ProjectRunPanel";
 import { LandingPage } from "./LandingPage";
@@ -190,7 +191,6 @@ export function App() {
   const [scan, setScan] = useState<{ busy: boolean; note: string | null }>({ busy: false, note: null });
   const [teamVersion, setTeamVersion] = useState(0);
   const [browserNoteHidden, setBrowserNoteHidden] = useState(false);
-  const [showApps, setShowApps] = useState(false);
   const [showIntro, setShowIntro] = useState<boolean>(() => !isTauri());
   const [theme, setTheme] = useState<"light" | "dark">(() => {
     try {
@@ -501,64 +501,6 @@ export function App() {
     [inTauri, activeProject],
   );
 
-  const handleShareDiffForReview = useCallback(async () => {
-    if (!inTauri || !activeProject || !runResult?.patchPreview) return;
-    setError(null);
-    try {
-      const diffText = runResult.patchPreview.files.map((f) => f.diffText).join("\n\n");
-      const res = await workerCall<{ ok: boolean; error?: string }>("review.share.create", {
-        taskId: runResult.worktreeId ?? runResult.runId,
-        workflowId: runResult.runId,
-        projectRoot: activeProject.rootPath,
-        title: runResult.goal.slice(0, 120),
-        revisionHash: runResult.patchPreview.patchId,
-        diffText,
-        openClaude: true,
-        contextSummary: `Goal: ${runResult.goal.slice(0, 400)} (bounded redacted snapshot)`,
-      });
-      if (!res.ok) {
-        setError(res.error ?? "Could not share diff snapshot.");
-        return;
-      }
-      await refreshReviews(activeProject.rootPath);
-    } catch (err) {
-      if (mountedRef.current) setError(err instanceof Error ? err.message : String(err));
-    }
-  }, [inTauri, activeProject, runResult, refreshReviews]);
-
-  const handleCreateSyntheticReviewShare = useCallback(async () => {
-    if (!inTauri) return;
-    setError(null);
-    try {
-      const res = await workerCall<{ ok: boolean; error?: string }>("review.share.create", {
-        syntheticDemo: true,
-        openClaude: true,
-        projectRoot: activeProject?.rootPath ?? undefined,
-      });
-      if (!res.ok) {
-        setError(res.error ?? "Could not create synthetic review example.");
-        return;
-      }
-      await refreshReviews(activeProject?.rootPath);
-      await refreshHistory();
-    } catch (err) {
-      if (mountedRef.current) setError(err instanceof Error ? err.message : String(err));
-    }
-  }, [inTauri, activeProject, refreshReviews, refreshHistory]);
-
-  const handleRevokeReviewShare = useCallback(
-    async (shareId: string, projectRoot: string) => {
-      if (!inTauri) return;
-      try {
-        await workerCall("review.share.revoke", { shareId, projectRoot });
-        await refreshReviews(activeProject?.rootPath);
-      } catch (err) {
-        if (mountedRef.current) setError(err instanceof Error ? err.message : String(err));
-      }
-    },
-    [inTauri, activeProject, refreshReviews],
-  );
-
   const refreshIdeMcp = useCallback(
     async (rootOverride?: string) => {
       if (!inTauri) return;
@@ -585,26 +527,33 @@ export function App() {
     [inTauri, activeProject],
   );
 
-  const ideWorking = Object.values(ideRuns).some((r) => r.state === "running");
+  // The answer comes from another app, so look for it while something is waiting.
+  const ideWaiting = ideShares.some((s) => s.status === "pending");
   useEffect(() => {
-    if (!ideWorking) return;
-    const t = setInterval(() => void refreshIdeMcp(), 3_000);
+    if (!ideWaiting) return;
+    const t = setInterval(() => void refreshIdeMcp(), 4_000);
     return () => clearInterval(t);
-  }, [ideWorking, refreshIdeMcp]);
+  }, [ideWaiting, refreshIdeMcp]);
+  const [setUpTool, setSetUpTool] = useState<string | null>(null);
+  const openSetup = (provider: string) => {
+    setSetUpTool(provider);
+    setView("team");
+  };
+  const removeIdeShare = (s: { id: string; projectRoot: string }) =>
+    void workerCall("ide.share.revoke", { shareId: s.id, projectRoot: s.projectRoot }).then(() => refreshIdeMcp()).catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)));
 
   const handleShareIdeTask = useCallback(
-    async (synthetic: boolean, start = false) => {
+    async (start: boolean) => {
       if (!inTauri) return;
       setError(null);
       try {
         const res = await workerCall<{ ok: boolean; error?: string; share?: { id: string } }>("ide.share.create", {
-          syntheticDemo: synthetic,
           projectRoot: activeProject?.rootPath ?? undefined,
-          worktreeId: !synthetic ? activeWorktree?.id ?? undefined : undefined,
-          worktreePath: !synthetic ? activeWorktree?.worktreePath ?? undefined : undefined,
-          baseHeadSha: !synthetic ? activeWorktree?.baseHeadSha ?? undefined : undefined,
-          title: synthetic ? undefined : goal.trim().slice(0, 120) || "IDE MCP task",
-          briefText: synthetic ? undefined : goal.trim(),
+          worktreeId: activeWorktree?.id ?? undefined,
+          worktreePath: activeWorktree?.worktreePath ?? undefined,
+          baseHeadSha: activeWorktree?.baseHeadSha ?? undefined,
+          title: goal.trim().slice(0, 120),
+          briefText: goal.trim(),
         });
         if (!res.ok) {
           setError(res.error ?? "Could not share IDE task brief.");
@@ -2036,7 +1985,7 @@ export function App() {
   const latestReview = [...(runResult?.messages ?? [])].reverse().find((m) => m.role === "reviewer") ?? null;
 
   // Before a project is open there is nothing to report, so the side panel stays out of the way.
-  const railOpen = Boolean(activeProject) || showApps || [...reviewShares, ...ideShares].some((s) => s.status === "pending");
+  const railOpen = Boolean(activeProject) || managedSessions.length > 0;
 
   if (view === "landing") {
     return (
@@ -2444,6 +2393,7 @@ export function App() {
               </div>
             )}
 
+            {inTauri && <FirstRun call={workerCall} />}
             <div className="page-intro">
               <h1>What should your team build?</h1>
               <p>
@@ -2496,7 +2446,7 @@ export function App() {
                     Stop
                   </button>
                 ) : (
-                  <div style={{ display: "flex", gap: 6 }}>
+                  <div className="composer-choices">
                     {activeProject && gitInfo?.isGitRepo && (
                       <button
                         type="button"
@@ -2511,10 +2461,26 @@ export function App() {
                     <button type="button" className={activeProject && gitInfo?.isGitRepo ? "btn" : "btn btn-primary"} onClick={() => void handleRun()} disabled={!inTauri || !goal.trim()}>
                       {activeProject && gitInfo?.isGitRepo ? "Quick single change" : "Run"}
                     </button>
+                    {activeProject && (
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => void handleShareIdeTask(acpStatus?.status === "available")}
+                        disabled={!inTauri || !goal.trim() || ideWaiting}
+                        title={acpStatus?.status === "available" ? "Antigravity writes the code alone. Your goal and this project's code go to Google. Nothing changes until you approve it." : "The agent in your own editor writes the code. Nothing changes until you approve it."}
+                      >
+                        {acpStatus?.status === "available" ? "Send to Antigravity" : "Send to my editor"}
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
             </div>
+
+            {activeProject && (
+              <EditorWork shares={ideShares} runs={ideRuns} proposals={ideProposals} onReview={(p) => void handleLoadIdeProposal(p)}
+                onStop={(s) => void workerCall("acp.cancel", { runId: s.workflowId }).then(() => refreshIdeMcp()).catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)))} onRemove={removeIdeShare} />
+            )}
 
             {inTauri && activeProject && gitInfo?.isGitRepo && (
               <ProjectRunPanel
@@ -2522,6 +2488,7 @@ export function App() {
                 projectRoot={activeProject.rootPath}
                 runId={teamRunId}
                 onSelect={setTeamRunId}
+                onSetUpClaude={() => openSetup("claude-desktop")}
                 onMerged={() => {
                   void refreshHistory(activeProject.rootPath);
                 }}
@@ -2692,15 +2659,6 @@ export function App() {
                     )}
                     <button
                       type="button"
-                      className="btn"
-                      onClick={() => void handleShareDiffForReview()}
-                      disabled={!activeProject || runResult.patchPreview.staleCount > 0}
-                      title="Share only this bounded redacted diff snapshot for Claude Desktop MCP review"
-                    >
-                      Share with Claude
-                    </button>
-                    <button
-                      type="button"
                       className="btn btn-primary"
                       onClick={() => void handleApproveAndApply()}
                       disabled={
@@ -2745,10 +2703,12 @@ export function App() {
                     ))}
                   </pre>
                 ))}
+                {inTauri && activeProject && runResult.patchPreview.staleCount === 0 && runResult.patchPreview.patchId !== settledPatchId && (
+                  <ClaudeReview call={workerCall} projectRoot={activeProject.rootPath} workflowId={runResult.runId} goal={runResult.goal}
+                    diff={runResult.patchPreview.files.map((f) => f.diffText).join("\n\n")} onSetUp={() => openSetup("claude-desktop")} />
+                )}
               </div>
             )}
-
-
 
             {rollbackNotice && <div className="notice notice-warn">{rollbackNotice}</div>}
 
@@ -2847,11 +2807,6 @@ export function App() {
                 )}
               </div>
 
-              {!railOpen && (
-                <p className="hint">
-                  Want Claude Desktop or your editor to help? <button type="button" className="link-btn" onClick={() => setShowApps(true)}>Show how</button>
-                </p>
-              )}
               {railOpen && <aside className="workspace-rail" aria-label="Workspace context">
                 {activeProject && <div className="rail-card">
                   <div className="rail-title">
@@ -2870,12 +2825,6 @@ export function App() {
                     <div className="rail-stat">
                       <span className="rail-stat-val">{projectMemory.length}</span>
                       <span className="rail-stat-lbl">Notes remembered</span>
-                    </div>
-                    <div className="rail-stat">
-                      <span className="rail-stat-val">
-                        {reviewShares.filter((s) => s.status === "pending").length + ideShares.filter((s) => s.status === "pending").length}
-                      </span>
-                      <span className="rail-stat-lbl">Waiting for another app</span>
                     </div>
                   </div>
                   <div className="hint" style={{ fontSize: 12 }}>
@@ -2929,124 +2878,6 @@ export function App() {
                     </div>
                   </div>
                 )}
-
-                {/* External MCP Review Shares & Findings (Claude Desktop Free — least privilege) */}
-                <div className="mcp-card">
-                  <div className="diff-head" style={{ gap: 6 }}>
-                    <div>
-                      <strong style={{ fontSize: 13 }}>Second opinion from Claude Desktop</strong>
-                      <div className="hint" style={{ fontSize: 11.5 }}>
-                        {reviewShares.filter((s) => s.status === "pending").length} waiting, {reviewFindings.length} received. Sharing opens Claude Desktop with the message ready: press Send there, then Refresh here. It only comments and cannot edit files.
-                      </div>
-                    </div>
-                    <div style={{ display: "flex", gap: 4 }}>
-                      <button type="button" className="btn btn-ghost" onClick={() => void refreshReviews()}>
-                        Refresh
-                      </button>
-                    </div>
-                  </div>
-                  <button type="button" className="btn" disabled={!inTauri} onClick={() => void handleCreateSyntheticReviewShare()}>
-                    Try with an example
-                  </button>
-                  <ConnectHelp kind="claude" copied={copiedKey === "help-claude"} onCopy={(text) => handleCopy("help-claude", text)} onOpenTeam={() => setView("team")} />
-                  {reviewShares.filter((s) => s.status !== "revoked").slice(0, 4).map((sh) => (
-                    <div key={sh.id} className="kv-row" style={{ padding: "6px 0" }}>
-                      <div style={{ minWidth: 0 }}>
-                        <div className="kv-key" style={{ fontSize: 12 }}>{sh.title}</div>
-                        <div className="mono hint" style={{ fontSize: 10.5 }}>{sh.id} · {sh.revisionHash.slice(0, 8)}</div>
-                      </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                        <span className={`badge ${sh.status === "reviewed" ? "badge-ok" : sh.status === "pending" ? "badge-warn" : "badge-err"}`}>
-                          {sh.status}
-                        </span>
-                        {sh.status === "pending" && (
-                          <button type="button" className="btn btn-ghost" onClick={() => void handleRevokeReviewShare(sh.id, sh.projectRoot)}>
-                            Revoke
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                  {reviewFindings.slice(0, 3).map((rf) => (
-                    <div key={rf.id} className="notice notice-warn" style={{ fontSize: 12 }}>
-                      <div style={{ display: "flex", gap: 4, flexWrap: "wrap", alignItems: "center", marginBottom: 4 }}>
-                        <span className="badge">
-                          {rf.isClaudeClient
-                            ? `Reported: ${rf.reviewerClient}`
-                            : `Generic MCP: ${rf.reviewerClient}`}
-                        </span>
-                        <span className="badge badge-warn">REVIEW ONLY</span>
-                      </div>
-                      <strong>{rf.verdict.replace(/_/g, " ")}</strong> — {rf.summary}
-                    </div>
-                  ))}
-                </div>
-
-                {/* IDE-Initiated Scoped MCP Tasks (Antigravity IDE without agy acp) */}
-                <div className="mcp-card">
-                  <div className="diff-head" style={{ gap: 6 }}>
-                    <div>
-                      <strong style={{ fontSize: 13 }}>Work done in your editor</strong>
-                      <div className="hint" style={{ fontSize: 11.5 }}>
-                        {ideShares.filter((s) => s.status === "pending").length} waiting, {ideProposals.length} received. Share your goal, let the agent in your editor write the code, then approve it here.
-                      </div>
-                    </div>
-                    <button type="button" className="btn btn-ghost" onClick={() => void refreshIdeMcp()}>
-                      Refresh
-                    </button>
-                  </div>
-                  <div className="hint" style={{ fontSize: 11.5 }}>
-                    {acpStatus?.status === "available"
-                      ? "Relay can start Antigravity in the background. Your goal and this project's code go to Google, and nothing changes until you approve it."
-                      : "Start the work from inside your editor. Relay cannot start it for you."}
-                  </div>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    {acpStatus?.status === "available" && (
-                      <button type="button" className="btn btn-primary" onClick={() => void handleShareIdeTask(false, true)} disabled={!activeProject || !goal.trim() || ideWorking}>
-                        {ideWorking ? "Antigravity is working…" : "Send to Antigravity"}
-                      </button>
-                    )}
-                    <button type="button" className="btn" onClick={() => void handleShareIdeTask(false)} disabled={!activeProject || !goal.trim()}>
-                      Share goal
-                    </button>
-                    <button type="button" className="btn" disabled={!inTauri} onClick={() => void handleShareIdeTask(true)}>
-                      Try with an example
-                    </button>
-                  </div>
-                  {(!activeProject || !goal.trim()) && <div className="hint" style={{ fontSize: 11.5 }}>Open a project and type a goal in the big box first.</div>}
-                  <ConnectHelp kind="editor" copied={copiedKey === "help-editor"} onCopy={(text) => handleCopy("help-editor", text)} onOpenTeam={() => setView("team")} />
-                  {ideShares.filter((s) => s.status !== "revoked").slice(0, 3).map((s) => (
-                    <div key={s.id} className="kv-row" style={{ padding: "5px 0" }}>
-                      <div style={{ minWidth: 0 }}>
-                        <div className="kv-key" style={{ fontSize: 12 }}>{s.title}</div>
-                        <div className="mono hint" style={{ fontSize: 10.5 }}>{s.id} · {s.revisionHash.slice(0, 8)}</div>
-                        {ideRuns[s.id] && <div role="status" style={{ fontSize: 12 }}>{ideRuns[s.id]!.detail}</div>}
-                      </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                        {ideRuns[s.id]?.state === "running" && (
-                          <button type="button" className="btn btn-ghost" onClick={() => void workerCall("acp.cancel", { runId: s.workflowId }).then(() => refreshIdeMcp())}>Stop</button>
-                        )}
-                        <span className={`badge ${s.status === "pending" ? "badge-warn" : s.status === "proposal_received" ? "badge-ok" : "badge-err"}`}>{s.status}</span>
-                        {s.status === "pending" && (
-                          <button type="button" className="btn btn-ghost" onClick={() => void workerCall("ide.share.revoke", { shareId: s.id, projectRoot: s.projectRoot }).then(() => refreshIdeMcp()).catch((err: unknown) => setError(err instanceof Error ? err.message : String(err)))}>
-                            Revoke
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                  {ideProposals.slice(0, 3).map((p) => (
-                    <div key={p.id} className="kv-row" style={{ flexDirection: "column", alignItems: "flex-start", gap: 6 }}>
-                      <div style={{ fontSize: 12 }}>
-                        <span className="badge badge-warn">awaiting approval</span>{" "}
-                        <strong>{p.clientName}</strong> · {p.proposedFiles.length} file(s) — {p.summary}
-                      </div>
-                      <button type="button" className="btn btn-primary" onClick={() => void handleLoadIdeProposal(p)} disabled={!activeProject}>
-                        Preview diff
-                      </button>
-                    </div>
-                  ))}
-                </div>
               </aside>}
             </div>
               </>
@@ -3063,7 +2894,7 @@ export function App() {
                 </div>
 
                 {connected
-                  ? <EmployeesPanel key={teamVersion} call={workerCall} inTauri={inTauri} onAddEndpoint={() => setSettingsOpen(true)} />
+                  ? <EmployeesPanel key={teamVersion} setUp={setUpTool} call={workerCall} inTauri={inTauri} onAddEndpoint={() => setSettingsOpen(true)} />
                   : <div className="notice notice-inline"><span>{scan.note ? `Relay's helper did not answer. ${scan.note}` : "Connecting to Relay's helper…"}</span>{scan.note && <button type="button" className="btn" onClick={() => void refreshEnvironment()}>Try again</button>}</div>}
 
                 <div className="section">
@@ -3091,7 +2922,7 @@ export function App() {
                   </div>
                   {scan.note && <p className="hint" role="status">{scan.note}</p>}
                   {activeIdeProfile && (
-                    <p className="hint">{activeIdeProfile.setupNote}</p>
+                    <p className="hint">{!activeIdeProfile.installed ? `${activeIdeProfile.ideLabel} was not found on this computer.` : activeIdeProfile.ideId.startsWith("antigravity") ? <>Its agent can write code for Relay. <button type="button" className="link-btn" onClick={() => openSetup("antigravity")}>Connect it</button></> : activeIdeProfile.setupNote}</p>
                   )}
                 </div>
 

@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 
 interface Line { kind: "add" | "del" | "same" | "gap"; no: number | null; text: string }
 export interface CodeFile { path: string; isNew: boolean; added: number; removed: number; lines: Line[] }
@@ -43,21 +43,17 @@ export function paint(text: string): ReactNode {
   return out;
 }
 
-/** The code the team has written, one file at a time. `prefer` opens the files of the selected task. */
-export function CodeView({ diff, prefer, empty }: { diff: string; prefer: readonly string[]; empty: string }) {
-  const files = useMemo(() => parseDiff(diff), [diff]);
-  const [picked, setPicked] = useState<{ path: string; from: string } | null>(null);
-  const from = prefer.join();
-  const file = files.find((f) => picked?.from === from && f.path === picked.path) ?? files.find((f) => prefer.includes(f.path)) ?? files[0];
-  if (!file) return <div className="code-view code-empty"><p>{empty}</p></div>;
+/** A file as it is, without a comparison. */
+export const plainFile = (path: string, text: string): CodeFile => {
+  const lines = text.replace(/\r?\n$/, "").split(/\r?\n/);
+  return { path, isNew: true, added: lines.length, removed: 0, lines: lines.map((t, i) => ({ kind: "add", no: i + 1, text: t })) };
+};
+
+/** One file the team has written or changed. */
+export function CodePane({ file }: { file: CodeFile }) {
   return (
     <div className="code-view">
-      <div className="code-tabs" role="tablist" aria-label="Changed files">
-        {files.map((f) => (
-          <button key={f.path} type="button" role="tab" aria-selected={f === file} title={f.path} onClick={() => setPicked({ path: f.path, from })}>{f.path.split("/").pop()}</button>
-        ))}
-      </div>
-      <div className="code-meta"><span>{file.path}</span><span>{file.isNew ? `New file, ${file.added} lines` : `${file.added} added, ${file.removed} removed`}</span></div>
+      <div className="code-meta"><span>{file.path}</span><span>{file.isNew ? `${file.added} lines` : `${file.added} added, ${file.removed} removed`}</span></div>
       <pre className="code-body" tabIndex={0}>
         {file.lines.slice(0, 1_500).map((l, i) => (
           <div key={i} className={`code-line ${file.isNew ? "" : `code-${l.kind}`}`}><i>{l.no ?? ""}</i><span>{l.kind === "gap" ? "…" : paint(l.text)}</span></div>

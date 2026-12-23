@@ -12,6 +12,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { redactSecrets } from "./redact.js";
+import { sandbox, testCommand } from "./sandbox.js";
 import { hashRevision, type RelayStore } from "./store.js";
 import { checkActionApproval } from "./verifier.js";
 
@@ -675,13 +676,16 @@ export function runApprovedProjectTest(
     let timedOut = false;
     let settled = false;
 
-    const child = spawn(executable, args, {
+    // Vitest needs native add-ons, which cannot run in the sandbox. It runs only when the project already has it installed.
+    const box = request.commandId === "vitest" ? null : sandbox(rootReal, { children: true });
+    const locked = box && request.commandId === "node-test" ? testCommand(box) : null;
+    const child = spawn(executable, locked?.args ?? args, {
       cwd: rootReal,
       stdio: ["ignore", "pipe", "pipe"],
       shell: false,
       windowsHide: true,
       // Minimal safe environment: never leak .env API keys into test subprocesses.
-      env: {
+      env: locked?.env ?? box?.env ?? {
         PATH: process.env.PATH,
         SYSTEMROOT: process.env.SYSTEMROOT,
         TEMP: process.env.TEMP,
@@ -694,6 +698,7 @@ export function runApprovedProjectTest(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      box?.close();
       const safeOut = clipLog(redactSecrets(stdout), 12_000);
       const zeroTestsRan = exitCode === 0 && !ranAnyCheck(rootReal, request.commandId, stdout, scriptAbs);
       const baseErr = redactSecrets(stderr).slice(0, 5_600);

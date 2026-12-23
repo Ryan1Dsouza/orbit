@@ -12,6 +12,7 @@ import { classifyFailure } from "./failures.js";
 import { DEFAULT_OLLAMA_BASE_URL, PREFERRED_OLLAMA_MODEL, probeOllama, type FetchLike } from "./ollama.js";
 import type { OpenCodeRunner } from "./opencode.js";
 import type { AgentLive } from "./liveFeed.js";
+import { DOWNLOADS, FirstRun } from "./firstRun.js";
 import { openLink } from "./openLink.js";
 import { ProjectPreviews } from "./projectPreview.js";
 import { ProjectRunner } from "./projectRun.js";
@@ -287,6 +288,7 @@ export function createProjectServices(o: ProjectServicesOptions) {
   };
 
   const previews = new ProjectPreviews();
+  const firstRun = new FirstRun({ baseUrl: ollamaBaseUrl, fetchFn: fetchFn ?? fetch, model: PREFERRED_OLLAMA_MODEL });
   const str = z.string().min(1);
   const run = z.object({ runId: str });
   const methods: Record<string, (p: unknown) => unknown> = {
@@ -325,6 +327,9 @@ export function createProjectServices(o: ProjectServicesOptions) {
       const q = run.extend({ contractId: str, items: z.unknown(), reason: z.string().max(600).default("") }).parse(p);
       return runner.changeContract(q.runId, q.contractId, q.items, q.reason);
     },
+    "project.needs": () => firstRun.needs(),
+    "project.getModel": () => firstRun.getModel(),
+    "project.getTool": (p) => ({ opened: openLink(DOWNLOADS[z.object({ tool: z.enum(["git", "ollama"]) }).parse(p).tool]) }),
     "project.live": (p) => ({ agents: runner.liveNow(run.parse(p).runId) }),
     "project.diff": (p) => ({ diff: runner.diff(run.parse(p).runId) }),
     // Serves the page as files. The program itself runs only when the user presses start, after the tests have passed.
@@ -344,9 +349,9 @@ export function createProjectServices(o: ProjectServicesOptions) {
       return { url, opened: openLink(url) };
     },
     "project.merge": (p) => {
-      const q = run.extend({ humanApproved: z.literal(true) }).parse(p);
+      const q = run.extend({ humanApproved: z.literal(true), acceptFindings: z.boolean().default(false) }).parse(p);
       previews.closeLook(q.runId);
-      return runner.merge(q.runId);
+      return runner.merge(q.runId, q.acceptFindings);
     },
     "employees.list": async () => ({ employees: await registry.list(), settings: registry.settings() }),
     "employees.cliStatus": async () => {
@@ -354,7 +359,7 @@ export function createProjectServices(o: ProjectServicesOptions) {
       return { codex, "claude-code": claude };
     },
     "agy.status": () => agyStatus(true),
-    /** Adds the account's models as Frontend developers. The user can change their role like anyone else's. */
+    /** Adds the account's models: the first builds pages, the next also tests and reviews. The user can change their role like anyone else's. */
     "agy.join": async () => {
       const s = await agyStatus(true);
       if (!s.signedIn || !s.models.length) throw new Error("Sign in to Antigravity first.");

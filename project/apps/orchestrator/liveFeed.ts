@@ -21,6 +21,8 @@ export interface AgentLive {
   /** Plan steps as the planner names them. */
   steps: string[];
   file: { path: string; content: string } | null;
+  /** Every file it has written for this task so far. */
+  files: string[];
   /** Words meant for people, without code or data. */
   says: string;
   actions: string[];
@@ -37,6 +39,8 @@ export function fileInReply(text: string): { path: string; content: string } | n
   for (const m of text.matchAll(/^```[^\n`]*?\bpath=(\S+)[^\n]*\n([\s\S]*?)(?:^```|$(?![\s\S]))/gm)) found = { path: m[1]!, content: m[2]! };
   return found;
 }
+
+const filesInReply = (text: string): string[] => Array.from(text.matchAll(/^```[^\n`]*?\bpath=(\S+)[^\n]*\n/gm), (m) => m[1]!);
 
 /** Task titles in a plan that may still be half written. */
 export function stepsInPlan(text: string): string[] {
@@ -73,7 +77,7 @@ export class LiveFeed {
     const entry: Entry = {
       text: "", timer: null,
       // The last file stays visible until the next one starts.
-      shown: { type: "agent_live", runId, ...who, employeeId: who.employeeId ?? null, working: true, steps: before?.shown.steps ?? [], file: before?.shown.file ?? null, says: "", actions: before?.shown.actions ?? [], updatedAt: "" },
+      shown: { type: "agent_live", runId, ...who, employeeId: who.employeeId ?? null, working: true, steps: before?.shown.steps ?? [], file: before?.shown.file ?? null, files: before?.shown.files ?? [], says: "", actions: before?.shown.actions ?? [], updatedAt: "" },
     };
     run.set(who.key, entry);
     this.send(entry);
@@ -86,7 +90,10 @@ export class LiveFeed {
           entry.text = "";
           s.employeeId = p.employeeId;
         } else if (p.kind === "text") entry.text = (entry.text + p.text).slice(0, MAX_TEXT);
-        else if (p.kind === "file") s.file = { path: p.path, content: redactSecrets(p.content.slice(0, MAX_FILE)) };
+        else if (p.kind === "file") {
+          s.files = [...new Set([...s.files, p.path])].slice(-200);
+          s.file = { path: p.path, content: redactSecrets(p.content.slice(0, MAX_FILE)) };
+        }
         else s.actions = [...s.actions, redactSecrets(p.text).slice(0, 160)].slice(-12);
         entry.timer ??= setTimeout(() => this.send(entry), EVERY_MS);
       },
@@ -113,6 +120,7 @@ export class LiveFeed {
       } else {
         const file = fileInReply(e.text);
         if (file) s.file = { path: file.path, content: redactSecrets(file.content.slice(0, MAX_FILE)) };
+        s.files = [...new Set([...s.files, ...filesInReply(e.text)])].slice(-200);
         s.says = redactSecrets(prose(e.text)).slice(-1_500);
       }
     }

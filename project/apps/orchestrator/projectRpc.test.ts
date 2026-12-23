@@ -27,7 +27,7 @@ const FILES = "```js path=sum.mjs\nexport const sum = (a, b) => a + b;\n```\n```
 const reply = (system: string) =>
   system.startsWith("Classify") ? '{"userInterface":false,"server":false,"storage":false,"otherParts":[]}'
     : system.includes("project manager") ? PLAN
-      : system.startsWith("You review") ? "VERDICT: APPROVED" : FILES;
+      : system.startsWith("You review") ? '{"findings":[]}' : FILES;
 
 function worker(cloudUp = true, listStatus = 200) {
   const calls: { url: string; auth: string | null; model: string; chat_template_kwargs?: unknown }[] = [];

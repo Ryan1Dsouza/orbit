@@ -1,11 +1,11 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
 import { cleanLaunch } from "./projectPlan.js";
 import { redactSecrets } from "./redact.js";
+import { sandbox, sandboxHint } from "./sandbox.js";
 
 export interface LaunchCheck {
   command: string;
@@ -101,10 +101,10 @@ export async function checkLaunch(root: string, command: string, signal: AbortSi
   const fail = (detail: string): LaunchCheck => ({ command, ok: false, serves: false, detail });
   if (!file || !existsSync(path.join(root, file))) return fail(`${file ?? "A start script"} does not exist.`);
   const port = await freePort();
-  const dataDir = mkdtempSync(path.join(os.tmpdir(), "relay-launch-"));
+  const box = sandbox(root);
   const child = spawn(process.execPath, [file], {
     cwd: root, shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"],
-    env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, TEMP: process.env.TEMP, TMP: process.env.TMP, PORT: String(port), DATA_DIR: dataDir, NO_COLOR: "1" },
+    env: { ...box.env, PORT: String(port) },
   });
   let output = "";
   const keep = (d: Buffer) => (output = (output + d.toString()).slice(-3_000));
@@ -130,7 +130,7 @@ export async function checkLaunch(root: string, command: string, signal: AbortSi
       if (exit !== undefined) {
         return exit === 0
           ? { command, ok: true, serves: false, detail: "It ran and finished without an error." }
-          : fail(`It exited with code ${exit}. ${redactSecrets(output).slice(-1_200)}`);
+          : fail(`It exited with code ${exit}. ${sandboxHint(output) ?? ""} ${redactSecrets(output).slice(-1_200)}`);
       }
       // Teammates may not have delivered the page yet, so "starts" only asks whether the port opens.
       if (options.expect === "starts") {
@@ -165,6 +165,6 @@ export async function checkLaunch(root: string, command: string, signal: AbortSi
       else child.kill("SIGKILL");
       await exited;
     }
-    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    box.close();
   }
 }

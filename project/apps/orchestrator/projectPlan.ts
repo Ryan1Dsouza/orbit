@@ -230,6 +230,62 @@ function unsettable(goal: string, items: readonly z.infer<typeof ContractItemSch
   return items.some((i) => new RegExp(`${words}|status|state\\b|toggle`, "i").test(`${i.name} ${i.input}`)) ? null : state;
 }
 
+/**
+ * Puts files the goal names where the goal says. Planners like to move a page to public/, where it can no longer load
+ * a module next to it. With a program to start, pages stay in public/, because that is the folder it serves.
+ */
+/** A success status that the goal states for an endpoint, as in "POST /api/x with { a } answers 200", decides over the plan. */
+function askedStatus(item: z.infer<typeof ContractItemSchema>, goal: string, adjustments: string[]): z.infer<typeof ContractItemSchema> {
+  const shape = (method: string, address: string) => `${method.toUpperCase()} ${address.replace(/[?#].*$/, "").replace(/[.,;:)]+$/, "").replace(/:\w+|\{\w+\}/g, ":x").replace(/\/$/, "")}`;
+  const own = /^\s*(GET|POST|PUT|PATCH|DELETE)\s+(\/\S*)/i.exec(item.name);
+  if (!own) return item;
+  const mentions = Array.from(goal.matchAll(/\b(GET|POST|PUT|PATCH|DELETE)\s+(\/[^\s]*)/gi));
+  const asked = new Set(mentions.flatMap((m, i) => {
+    if (shape(m[1]!, m[2]!) !== shape(own[1]!, own[2]!)) return [];
+    // Only what is said before the next endpoint belongs to this one.
+    const said = goal.slice(m.index + m[0].length, mentions[i + 1]?.index);
+    const status = /\b(?:answers?|returns?|responds?|replies|gives?|status)\b[^.\d]{0,30}\b(20[0-4])\b/i.exec(said)?.[1] ?? /\band (?:answers?|returns?) (20[0-4])\b/i.exec(said)?.[1];
+    return status ? [status] : [];
+  }));
+  const [status] = asked;
+  const stated = /^\s*(2\d\d)\b/.exec(item.output)?.[1];
+  if (asked.size !== 1 || stated === status) return item;
+  adjustments.push(`${item.name}: success is ${status}, as the goal says.`);
+  return { ...item, output: `${status} ${item.output.replace(/^\s*2\d\d\b[\s:]*/, "")}`.trim() };
+}
+
+/** The user said that the page needs no program behind it. */
+const noServer = (goal: string) => /\.html\b/i.test(goal) && /\b(?:no|without an?|without any)\s+(?:web\s+|node\s+)?server\b/i.test(goal);
+
+/** Pages and modules the goal names. Other names, such as people.csv, may only be examples. */
+export const namedCode = (goal: string) => [...new Set(Array.from(goal.matchAll(/(?<![\w./\\-])(?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)*\.(?:html|mjs)\b/gi), (m) => m[0]))];
+
+/** Who writes a page or module that no task owns yet. */
+export const ownerForNew = <T extends { role: string; files: readonly string[] }>(tasks: readonly T[], file: string): T | undefined =>
+  (/\.html$/i.test(file) ? tasks.find((t) => t.role === "frontend") : undefined) ?? tasks.find((t) => !t.files.every(isTestPath)) ?? tasks[0];
+
+function keepNamedFiles(raw: PlanDraft, goal: string, exists: (file: string) => boolean, adjustments: string[]): PlanDraft {
+  const named = [...new Set(Array.from(goal.matchAll(/(?<![\w./\\-])(?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)*\.(?:html|css|[cm]?js|json|md|txt|csv)\b/gi), (m) => m[0]))];
+  const files = raw.tasks.flatMap((t) => t.files);
+  const moves = new Map<string, string>();
+  for (const want of named) {
+    if (files.includes(want)) continue;
+    const found = files.filter((f) => f.endsWith(`/${want}`));
+    if (found.length !== 1 || exists(found[0]!)) continue;
+    const folder = found[0]!.slice(0, -want.length);
+    if (folder === "public/" && raw.launch?.trim() && !noServer(goal)) continue;
+    // The page's own script and style move with it.
+    const along = /\.html$/i.test(want) ? files.filter((f) => f.startsWith(folder) && !f.includes("*") && !exists(f)) : [found[0]!];
+    if (along.some((f) => files.includes(f.slice(folder.length)))) continue;
+    for (const f of along) moves.set(f, f.slice(folder.length));
+  }
+  if (moves.size === 0) return raw;
+  for (const [from, to] of moves) adjustments.push(`${from} is now ${to}, because the goal names the file there.`);
+  const swap = (v: unknown): unknown => typeof v === "string" ? [...moves].reduce((text, [from, to]) => text.replaceAll(from, to), v)
+    : Array.isArray(v) ? v.map(swap) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, swap(x)])) : v;
+  return swap(raw) as PlanDraft;
+}
+
 export function validatePlan(
   raw: unknown,
   env: {
@@ -245,6 +301,8 @@ export function validatePlan(
     /** How many tasks this goal deserves. Stops a model from padding a small request. */
     maxTasks?: number;
     hasTypeScript?: boolean;
+    /** Whether the project already has this file. Existing files are never moved. */
+    hasFile?: (file: string) => boolean;
   },
 ): PlanCheck {
   const errors: string[] = [];
@@ -258,7 +316,22 @@ export function validatePlan(
       adjustments,
     };
   }
-  const draft = parsed.data;
+  const draft = env.goal ? keepNamedFiles(parsed.data, env.goal, env.hasFile ?? (() => false), adjustments) : parsed.data;
+  if (env.goal && draft.launch?.trim() && noServer(env.goal)) {
+    adjustments.push(`Launch command "${draft.launch}" was removed, because the goal asks for a page without a server.`);
+    draft.launch = null;
+  }
+  for (const file of env.goal && draft.tasks.length > 0 ? namedCode(env.goal) : []) {
+    if (env.hasFile?.(file) || draft.tasks.some((t) => t.files.some((f) => f === file || f.endsWith(`/${file}`) || patternsOverlap(f, file)))) continue;
+    if (!env.settleOverlaps) {
+      errors.push(`The goal asks for ${file}, but no task writes it. Add it to the "files" of the task that should write it, and say in the description what it must do.`);
+      continue;
+    }
+    const owner = ownerForNew(draft.tasks, file)!;
+    owner.files.push(file);
+    owner.description += ` Also write ${file}, as the goal describes.`;
+    adjustments.push(`${file} was added to "${owner.id}", because the goal asks for it.`);
+  }
   if (!draft.objective.trim()) errors.push("The plan has no objective.");
   const limit = Math.min(env.maxTasks ?? MAX_PLAN_TASKS, MAX_PLAN_TASKS);
   if (draft.tasks.length > limit) {
@@ -270,7 +343,7 @@ export function validatePlan(
     const id = slug(c.id);
     if (!id || contracts.some((x) => x.id === id)) errors.push(`Contract id "${c.id}" is empty or duplicated.`);
     else if (c.items.length === 0) errors.push(`Contract "${id}" defines nothing.`);
-    else contracts.push({ ...c, id, version: 1, items: c.kind === "api" ? c.items.map((i) => settleStatus(i, adjustments)) : c.items });
+    else contracts.push({ ...c, id, version: 1, items: c.kind === "api" ? c.items.map((i) => settleStatus(askedStatus(i, env.goal ?? "", adjustments), adjustments)) : c.items });
   }
 
   for (const c of contracts.filter((x) => x.kind === "api")) {
@@ -356,7 +429,13 @@ export function validatePlan(
   }
   if (errors.length === 0 && !levels(tasks)) errors.push("The task dependencies form a cycle.");
   if (tasks.length > 0 && !env.hasTests && !tasks.some((t) => t.files.some((f) => isTestPath(f) || /test/i.test(f)))) {
-    errors.push('No task writes automated tests. Give a task a "*.test.mjs" file.');
+    if (!env.settleOverlaps) errors.push('No task writes automated tests. Give a task a "*.test.mjs" file.');
+    else {
+      const owner = tasks.find((t) => t.role === "tester") ?? tasks.find((t) => t.role !== "frontend" && !t.files.some((f) => /\.html$/i.test(f))) ?? tasks[0]!;
+      owner.files.push("test/main.test.mjs");
+      owner.acceptance.push("test/main.test.mjs checks the behavior the goal describes with node:test");
+      adjustments.push(`"${owner.id}" also writes test/main.test.mjs, because no task wrote tests.`);
+    }
   }
 
   if (errors.length === 0) {
@@ -388,7 +467,17 @@ export function validatePlan(
       }
     }
   }
-  const waves = errors.length === 0 ? levels(tasks) : null;
+  let waves = errors.length === 0 ? levels(tasks) : null;
+  if (waves && contracts.length === 0 && env.settleOverlaps) {
+    // Without an agreement they cannot work side by side, so each sees the finished files of the one before. Pages come last.
+    for (let wide = waves.find((w) => w.length > 1); wide; wide = waves.find((w) => w.length > 1)) {
+      const page = (t: PlanTask) => Number(t.role === "frontend" || t.files.some((f) => /\.html$/i.test(f)));
+      const [first, ...later] = tasks.filter((t) => wide!.includes(t.id)).sort((a, b) => page(a) - page(b));
+      for (const t of later) t.dependsOn.push(first!.id);
+      adjustments.push(`${later.map((t) => `"${t.id}"`).join(" and ")} now wait for "${first!.id}", because the plan has no contract between them.`);
+      waves = levels(tasks)!;
+    }
+  }
   if (waves) {
     const together = waves.find((w) => w.length > 1);
     if (together && contracts.length === 0) {

@@ -1,12 +1,12 @@
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import os from "node:os";
 import path from "node:path";
 import { entryFile, freePort, listening } from "./launchCheck.js";
 import { redactSecrets } from "./redact.js";
+import { sandbox } from "./sandbox.js";
 
 const TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
@@ -61,10 +61,11 @@ async function runProgram(root: string, command: string, trial = false): Promise
   const file = entryFile(root, command);
   if (!file || !existsSync(path.join(root, file))) throw new Error(`The project's start file was not found. Try ${command} in ${root}.`);
   const port = await freePort();
-  const dataDir = trial ? mkdtempSync(path.join(os.tmpdir(), "relay-trial-")) : null;
+  // A merged project keeps its data beside its server, where it is when the user starts it without Relay.
+  const box = sandbox(root, trial ? {} : { dataDir: path.join(realpathSync(root), "data") });
   const child = spawn(process.execPath, [file], {
     cwd: root, shell: false, windowsHide: true, stdio: ["ignore", "ignore", "pipe"],
-    env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, TEMP: process.env.TEMP, TMP: process.env.TMP, PORT: String(port), NO_COLOR: "1", ...(dataDir ? { DATA_DIR: dataDir } : {}) },
+    env: { ...box.env, PORT: String(port) },
   });
   let errors = "";
   child.stderr.on("data", (d: Buffer) => (errors = (errors + d.toString()).slice(-2_000)));
@@ -75,11 +76,7 @@ async function runProgram(root: string, command: string, trial = false): Promise
       if (process.platform === "win32") spawnSync("taskkill", ["/T", "/F", "/PID", String(child.pid)], { stdio: "ignore", windowsHide: true });
       else child.kill("SIGKILL");
     }
-    try {
-      if (dataDir) rmSync(dataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
-    } catch {
-      // The system clears its temporary folder.
-    }
+    box.close();
   };
   for (const until = Date.now() + 8_000; Date.now() < until && !ended;) {
     if (await listening(port)) return { url: `http://localhost:${port}/`, alive: () => !ended, close };

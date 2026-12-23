@@ -91,6 +91,8 @@ interface Script {
   brainRoutes?: { provider: string; modelId: string }[];
   store?: RelayStore;
   setup?: (reg: EmployeeRegistry) => void;
+  testCheck?: "matches" | "contradicts";
+  review?: (r: ModelRequest) => { severity: string; file: string; problem: string; evidence: string }[];
 }
 function team(script: Script) {
   const store = script.store ?? new RelayStore(":memory:");
@@ -105,10 +107,11 @@ function team(script: Script) {
     store, registry, supervisor: new SessionSupervisor(),
     brainRoutes: () => script.brainRoutes ?? [{ provider: "ollama", modelId: "qwen3.5:4b" }],
     call: async (r) => {
-      if (r.system.startsWith("You review")) return { text: "VERDICT: APPROVED\nNo defects." };
+      if (r.system.startsWith("You review")) return { text: JSON.stringify({ findings: script.review?.(r) ?? [] }) };
       const taskId = /YOUR TASK \(([\w-]+)\)/.exec(r.user)?.[1];
       if (!taskId) {
         if (r.system.startsWith("Classify")) return { text: '{"userInterface":true,"server":true,"storage":true,"otherParts":[]}' };
+        if (r.system.startsWith("You check one line")) return { text: JSON.stringify({ agreed: "[{ name: string }]", checked: "x", verdict: script.testCheck ?? "not_agreed" }) };
         const custom = script.brain?.(r);
         if (custom !== undefined) return { text: custom };
         if (r.system.includes("project manager of a software team")) return { text: JSON.stringify(script.plan) };
@@ -339,6 +342,68 @@ describe("project run", { timeout: 90_000 }, () => {
     expect(t.requests.map((r) => r.taskId).slice(2)).toEqual(["tests", "backend"]);
     expect(t.requests[3]!.request.user).toMatch(/--- test\/app\.test\.mjs ---/);
     expect(done.repairRounds).toBe(1);
+  });
+
+  it("corrects a test that contradicts the plan without touching the right code", async () => {
+    const wrong = APP_TEST("name").replace(/"one"/g, '"three"');
+    const t = team({ plan: appPlan, testCheck: "contradicts", worker: (r, id, n) => (id === "tests" && n === 1 ? wrong : buildApp(r, id)) });
+    const done = await t.built(repo());
+    expect(done.status).toBe("awaiting_merge_approval");
+    expect(t.requests.map((r) => r.taskId).slice(2)).toEqual(["tests", "tests"]);
+    expect(t.requests[3]!.request.user).toMatch(/The test is wrong, not the program[\s\S]*three[\s\S]*contradicts the contract/);
+    expect(t.types(done.runId)).toContain("TEST_QUESTIONED");
+  });
+
+  it("never changes tests that match the plan, and lets the debugger take over the wrong code", async () => {
+    const t = team({
+      plan: appPlan, testCheck: "matches", providers: ["ollama", "groq"],
+      setup: (reg) => reg.save({ ...reg.profiles().find((p) => p.provider === "groq")!, roles: ["debugger"] }),
+      brain: (r) => (r.system.includes("combined project failed") ? '{"taskId":"tests","instruction":"Expect two"}' : undefined) as string,
+      worker: (r, id) => (id === "backend" && r.route.provider === "ollama" ? SERVER("name").replace('"one"', '"two"') : buildApp(r, id)),
+    });
+    const done = await t.built(repo());
+    expect(done.status).toBe("awaiting_merge_approval");
+    expect(t.requests.filter((r) => r.taskId === "tests")).toHaveLength(1);
+    expect(t.requests.at(-1)).toMatchObject({ taskId: "backend", request: { route: { provider: "groq" } } });
+  });
+
+  const flaw = { severity: "blocking", file: "server.mjs", problem: "Items come back unsorted", evidence: "GET /api/items" };
+  const withReviewer = (reg: EmployeeRegistry) => void reg.save({ ...reg.profiles().find((p) => p.provider === "groq")!, roles: ["reviewer"] });
+
+  it("sends a chosen reviewer's findings to the owner of the file and looks again", async () => {
+    let looks = 0;
+    const t = team({ plan: appPlan, providers: ["ollama", "groq"], setup: withReviewer, worker: buildApp, review: () => (looks++ === 0 ? [flaw, { ...flaw, severity: "minor", problem: "Long line" }] : []) });
+    const done = await t.built(repo());
+    expect([done.status, looks, done.openFindings, done.review!.verdict]).toEqual(["awaiting_merge_approval", 2, [], "approved"]);
+    const again = t.requests.filter((r) => r.taskId === "backend")[1]!.request.user;
+    expect(again).toMatch(/reviewer found problems[\s\S]*unsorted/);
+    expect(again).not.toContain("Long line");
+  });
+
+  it("gives work that comes back to whoever solved it, not to someone who could not", async () => {
+    let looks = 0;
+    const t = team({
+      plan: appPlan, providers: ["ollama", "groq"], review: () => (looks++ === 0 ? [flaw] : []),
+      setup: (reg) => void reg.save({ ...reg.profiles().find((p) => p.provider === "groq")!, roles: ["reviewer", "debugger"] }),
+      worker: (r, id, n) => (id === "backend" && n <= 3 ? file("server.mjs", `const broken${n} = ;`) : buildApp(r, id)),
+    });
+    const done = await t.built(repo());
+    const who = done.tasks.backend!.attempts.map((a) => [a.employeeId, a.outcome]);
+    expect(done.status).toBe("awaiting_merge_approval");
+    expect(who.at(-1)).toEqual(who.at(-2));
+    expect(who.at(-1)![1]).toBe("accepted");
+    expect(who.at(-1)![0]).not.toBe(who[0]![0]);
+  });
+
+  it("holds the merge while findings are open, and only shows what a stand-in thinks", async () => {
+    const t = team({ plan: appPlan, providers: ["ollama", "groq"], setup: withReviewer, worker: buildApp, review: () => [flaw] });
+    const done = await t.built(repo());
+    expect([done.status, done.reviewRounds]).toEqual(["awaiting_merge_approval", 2]);
+    expect(done.summary).toMatch(/still sees 1 problem/);
+    expect(() => t.runner.merge(done.runId)).toThrow(/still sees 1 problem/);
+    expect(t.runner.merge(done.runId, true).status).toBe("applied");
+    const alone = await team({ plan: appPlan, worker: buildApp, review: () => [flaw] }).built(repo());
+    expect(alone).toMatchObject({ status: "awaiting_merge_approval", openFindings: [], review: { advisory: true, verdict: "changes_requested", findings: [flaw] } });
   });
 
   it("stops blaming code that did not fix the failure, and turns to the wrong test", async () => {

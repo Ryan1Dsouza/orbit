@@ -70,7 +70,7 @@ function main([command, file]: string[]): number {
   return 2;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && /^kaggleTools\./i.test(path.basename(process.argv[1])) && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     process.exitCode = main(process.argv.slice(2));
   } catch (err) {

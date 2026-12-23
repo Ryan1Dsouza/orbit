@@ -106,3 +106,21 @@ describe("worker replies", () => {
     expect(r.contractChanges).toEqual([{ contractId: "api", change: "add done" }]);
   });
 });
+
+it("notices a page that loads a file nobody makes, and names the one that was meant", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-page-"));
+  try {
+    fs.writeFileSync(path.join(root, "text.mjs"), "export const n = 1;");
+    const look = (body: string, later = false) => {
+      fs.writeFileSync(path.join(root, "index.html"), body);
+      return checkFiles(root, { files: ["index.html"] } as PlanTask, ["index.html"], () => later);
+    };
+    const wrong = '<script type="module">import { n } from "./text.mjs.js";</script>';
+    expect(look(wrong).problems.join()).toMatch(/text\.mjs\.js does not exist[\s\S]*called text\.mjs\./);
+    expect(look(wrong, true)).toMatchObject({ problems: [], waiting: true });
+    expect(look('<script src="app.js"></script>').problems.join()).toMatch(/app\.js does not exist/);
+    expect(look('<script type="module">import { n } from "./text.mjs";</script><script src="/api.js"></script>').problems).toEqual([]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

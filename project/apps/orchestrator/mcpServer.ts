@@ -758,7 +758,8 @@ function isMainModule(): boolean {
   if (!process.argv[1]) return false;
   const currentFile = path.resolve(fileURLToPath(import.meta.url));
   const invokedFile = path.resolve(process.argv[1]);
-  return path.toNamespacedPath(currentFile) === path.toNamespacedPath(invokedFile);
+  // The installed worker is one file that contains this code too, so the name decides which of the two was started.
+  return /^mcpServer\./i.test(path.basename(invokedFile)) && path.toNamespacedPath(currentFile) === path.toNamespacedPath(invokedFile);
 }
 
 if (isMainModule()) {

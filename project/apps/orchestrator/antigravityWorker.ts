@@ -69,7 +69,9 @@ export function antigravityEmployees(models: AgyStatus["models"]): EmployeeProfi
     if (!families.has(name) || /-high$/.test(m.id)) families.set(name, m);
   }
   return [...families].map(([name, m], i) => profile({
-    provider: "antigravity", modelId: m.id, label: `${name} (Antigravity)`, enabled: true, roles: ["frontend"], priority: Math.min(1 + i, 99),
+    provider: "antigravity", modelId: m.id, label: `${name} (Antigravity)`, enabled: true,
+    // The second model tests, reviews and takes over failed code, so the one that builds the page does not check its own work.
+    roles: i === 0 && families.size > 1 ? ["frontend"] : ["frontend", "tester", "reviewer", "debugger"], priority: Math.min(1 + i, 99),
     contextTokens: 200_000, tools: [EDITS_IN_PLACE],
   }));
 }

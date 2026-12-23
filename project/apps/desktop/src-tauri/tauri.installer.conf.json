@@ -1,0 +1,9 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "build": { "beforeBuildCommand": "pnpm build && node scripts/packWorker.mjs" },
+  "bundle": {
+    "targets": ["nsis"],
+    "resources": { "resources/orchestrator/": "orchestrator/", "resources/node/": "node/" },
+    "windows": { "nsis": { "installMode": "currentUser" } }
+  }
+}

@@ -3,6 +3,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { builtinModules } from "node:module";
 import path from "node:path";
 import vm from "node:vm";
+import { sandboxHint } from "./sandbox.js";
 import { isTestPath, ownsFile, type PlanTask } from "./projectPlan.js";
 import { extractProposedFileEdits } from "./teamEngine.js";
 import { validateRelPath, type PatchFileEdit } from "./workspace.js";
@@ -192,6 +193,8 @@ export function describeTestFailure(root: string, output: string): string {
   const details = lines.findIndex((l) => l.startsWith("✖ failing tests"));
   // A crash explains every "connection reset" after it, and Node prints it before the summary.
   const crashes = [...new Set(Array.from(lines.join("\n").matchAll(/^\S.*\.[cm]?js:\d+\n(?:.*\n){1,14}?Node\.js v.*$/gm), (m) => m[0].replace(/\nNode\.js v.*$/, "")))];
+  // An error the program caught and reported is usually the cause behind a failed check. Test errors are indented or assertions.
+  const reported = [...new Set(Array.from(lines.join("\n").matchAll(/^(?!AssertionError)(\w*Error: .*)\n\s+at .*?([\w./-]+\.[cm]?js):(\d+)/gm), (m) => (isTestPath(m[2]!) ? "" : `${m[1]} (${m[2]}:${m[3]})`)).filter(Boolean))];
   // The assertion itself says more than its message, and shows at a glance when the test is what is wrong.
   const failing = new Set<string>();
   for (const [, file, line] of lines.join("\n").matchAll(/([\w./\\-]+\.[cm]?js):(\d+):(?!1\b)\d+/g)) {
@@ -202,9 +205,13 @@ export function describeTestFailure(root: string, output: string): string {
       // Not a file of this project.
     }
   }
+  const hint = sandboxHint(output);
   const text = [
+    ...(hint ? [hint] : []),
     ...(crashes.length ? ["The program crashed. Fix this first; the failures below may only be its result:", ...crashes.slice(0, 3)] : []),
     ...(crashes.some((c) => /at (?:async )?Server\./.test(c)) ? ["An error thrown while answering a request was not caught, and that ends the whole server. Keep the throw, and put the body of the request handler in try/catch: answer 400 for a body that is not valid JSON, 500 for anything else."] : []),
+    ...(reported.length && !crashes.length ? ["The program reported these errors while the tests ran. Fix them first; they are probably the cause:", ...reported.slice(0, 4)] : []),
+    ...(!reported.length && !crashes.length && /^\s*500 !== [1-4]\d\d\s*$/m.test(output) ? ["The program answered 500, so it caught an error and hid it. Find what throws. In every catch block that answers 500, call console.error(err) first; the next run then shows the cause."] : []),
     ...(failing.size ? ["Failing lines:", ...[...failing].slice(0, 6)] : []),
     ...(details > 0 ? [...lines.filter((l) => /^ℹ (?:tests|pass|fail)/.test(l)), ...lines.slice(details)] : lines),
   ].join("\n");
@@ -252,6 +259,21 @@ function pageScriptProblems(root: string, page: string): string[] {
   });
 }
 
+/** Files next to the page that its scripts need. Addresses that start with "/" belong to the server. */
+function pageLoads(html: string): string[] {
+  return Array.from(html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)).flatMap(([, attrs, body]) => {
+    const src = /\bsrc\s*=\s*["']([^"'?#]+)/i.exec(attrs!)?.[1];
+    if (src) return /^(?:[a-z]+:|\/)/i.test(src) ? [] : [src];
+    return /\btype\s*=\s*["']?module/i.test(attrs!) ? importsOf(body!).filter((s) => s.startsWith(".")) : [];
+  });
+}
+
+/** Names the file that was probably meant, such as text.mjs for text.mjs.js. */
+function nearName(root: string, target: string): string {
+  const meant = [target.replace(/\.[^./]+$/, ""), `${target}.mjs`, `${target}.js`, target.replace(/\.js$/, ".mjs"), target.replace(/\.mjs$/, ".js")].find((f) => f !== target && existsSync(path.join(root, f)) && statSync(path.join(root, f)).isFile());
+  return meant ? ` The file is called ${meant}.` : "";
+}
+
 /** Static checks on a task's files: present, parseable, and importing only things that exist. */
 export function checkFiles(
   root: string,
@@ -277,7 +299,15 @@ export function checkFiles(
     const abs = path.join(root, rel);
     if (!existsSync(abs)) continue;
     const source = readFileSync(abs, "utf8");
-    if (/\.html?$/i.test(rel)) problems.push(...pageScriptProblems(root, rel));
+    if (/\.html?$/i.test(rel)) {
+      problems.push(...pageScriptProblems(root, rel));
+      for (const spec of pageLoads(source)) {
+        const target = path.posix.normalize(path.posix.join(path.posix.dirname(rel), spec));
+        if (resolveImport(root, rel, spec) || target.startsWith("..")) continue;
+        if (comingLater(target)) waiting = true;
+        else problems.push(`${rel} loads "${spec}", but ${target} does not exist and nobody is creating it.${nearName(root, target)}`);
+      }
+    }
     if (rel.endsWith(".json")) {
       try {
         JSON.parse(source);
@@ -305,7 +335,7 @@ export function checkFiles(
         if (resolveImport(root, rel, spec)) continue;
         const target = path.posix.normalize(path.posix.join(path.posix.dirname(rel), spec));
         if (comingLater(target)) waiting = true;
-        else problems.push(`${rel} imports "${spec}", but ${target} does not exist and nobody is creating it.`);
+        else problems.push(`${rel} imports "${spec}", but ${target} does not exist and nobody is creating it.${nearName(root, target)}`);
       } else if (!spec.startsWith("node:") && !spec.startsWith("/") && !/^https?:/.test(spec)) {
         const name = spec.startsWith("@") ? spec.split("/").slice(0, 2).join("/") : spec.split("/")[0]!;
         if (!packages.has(name)) problems.push(`${rel} imports the package "${name}", which this project does not have. Use Node.js built-in modules.`);

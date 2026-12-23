@@ -28,6 +28,6 @@ describe("live feed", () => {
     first.done();
     second.onLive({ kind: "file", path: "web/index.html", content: "<p>" });
     second.done();
-    expect(feed.snapshot("r")).toMatchObject([{ employeeId: "x/two", working: false, file: { path: "web/index.html" }, actions: [] }]);
+    expect(feed.snapshot("r")).toMatchObject([{ employeeId: "x/two", working: false, file: { path: "web/index.html" }, files: ["k.mjs", "web/index.html"], actions: [] }]);
   });
 });

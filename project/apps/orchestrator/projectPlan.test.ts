@@ -235,3 +235,38 @@ describe("failure classification", () => {
     ["ENOSPC: no space left on device", "environment"],
   ])("%s", (text, kind) => expect(classifyFailure(text)).toBe(kind));
 });
+
+it("keeps a file where the goal names it", () => {
+  const goal = "A page index.html that uses tip.mjs.";
+  const plan = (launch: string | null) => draft([task("maths", ["tip.mjs", "tip.test.mjs"]), task("page", ["public/index.html", "public/app.js"], { description: "Write public/index.html", dependsOn: ["maths"] })], { launch });
+  const files = (launch: string | null, extra = {}) => validatePlan(plan(launch), { ...env, goal, ...extra }).plan!.tasks[1]!;
+  expect(files(null)).toMatchObject({ files: ["index.html", "app.js"], description: "Write index.html" });
+  expect(files("node server.mjs").files).toEqual(["public/index.html", "public/app.js"]);
+  expect(files(null, { hasFile: (f: string) => f.startsWith("public/") }).files).toEqual(["public/index.html", "public/app.js"]);
+});
+
+it("does not let a plan forget a page the goal names, or start a program for a page without a server", () => {
+  const goal = "A page index.html with counts from text.mjs. Written with Node.js in mind, reads people.csv. No server.";
+  const plan = () => draft([task("count", ["text.mjs", "text.test.mjs"])], { launch: "node text.mjs" });
+  expect(validatePlan(plan(), { ...env, goal }).errors).toEqual([expect.stringMatching(/asks for index\.html, but no task/)]);
+  const settled = validatePlan(plan(), { ...env, goal, settleOverlaps: true }).plan!;
+  expect(settled).toMatchObject({ launch: null, tasks: [{ files: ["text.mjs", "text.test.mjs", "index.html"] }] });
+  expect(validatePlan(plan(), { ...env, goal, hasFile: () => true }).errors).toEqual([]);
+  const moved = draft([task("count", ["text.mjs", "text.test.mjs"]), task("page", ["public/index.html"], { dependsOn: ["count"] })], { launch: "node text.mjs" });
+  expect(validatePlan(moved, { ...env, goal }).plan!.tasks[1]!.files).toEqual(["index.html"]);
+});
+
+it("settles a missing contract and missing tests on the last attempt instead of giving up", () => {
+  const p = validatePlan(draft([task("page", ["index.html"], { role: "frontend" }), task("maths", ["tip.mjs"]), task("text", ["text.mjs"])]), { ...env, settleOverlaps: true });
+  expect(p.errors).toEqual([]);
+  expect(p.plan!.waves).toEqual([["maths"], ["text"], ["page"]]);
+  expect(p.plan!.tasks.find((t) => t.id === "maths")!.files).toEqual(["tip.mjs", "test/main.test.mjs"]);
+});
+
+it("takes a success status from the goal instead of guessing it", () => {
+  const goal = "POST /api/polls with { question } answers 201 with the poll, or 400. POST /api/polls/:id/votes with { option } takes a position, starting at 0, adds one vote and answers 200 with the poll. GET /api/polls returns 250 polls at most. DELETE /api/polls/:id answers 204.";
+  const item = (name: string, output: string) => ({ name, input: "{ option: number }", output, errors: "" });
+  const items = [item("POST /api/polls", "{ id }"), item("POST /api/polls/{pollId}/votes", "201 { id }"), item("GET /api/polls", "[]"), item("DELETE /api/polls/:id", "")];
+  const p = validatePlan(draft([task("a", ["server.mjs", "a.test.mjs"], { contracts: ["api"] })], { contracts: [{ ...api, items }] }), { ...env, goal, settleOverlaps: true });
+  expect(p.plan!.contracts[0]!.items.map((i) => i.output)).toEqual(["201 { id }", "200 { id }", "200 []", "204"]);
+});

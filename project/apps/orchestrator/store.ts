@@ -1829,7 +1829,7 @@ export class RelayStore {
     contextSummary?: string;
     sharedBy?: string;
   }): { ok: true; share: StoredReviewShare } | { ok: false; error: string } {
-    const cleanDiff = sanitizeUntrustedReviewText(input.diffText, 16_000);
+    const cleanDiff = sanitizeUntrustedReviewText(input.diffText, 60_000);
     if (!cleanDiff) {
       return { ok: false, error: "Diff snapshot cannot be empty." };
     }

@@ -38,6 +38,8 @@ export interface TaskState {
   error: string | null;
 }
 
+export interface ReviewFinding { severity: "blocking" | "minor"; file: string; problem: string; evidence: string }
+
 export interface ProjectRun {
   runId: string;
   goal: string;
@@ -54,7 +56,8 @@ export interface ProjectRun {
   tests: { passed: boolean; commandLabel: string; exitCode: number | null; stdout: string; stderr: string } | null;
   testsRevised: string[];
   launch: { command: string; ok: boolean; serves: boolean; detail: string } | null;
-  review: { employeeId: string; verdict: "approved" | "changes_requested"; text: string } | null;
+  review: { employeeId: string; verdict: "approved" | "changes_requested"; text: string; findings?: ReviewFinding[]; advisory?: boolean } | null;
+  openFindings?: { file: string; problem: string }[];
   maxObservedWorkers: number;
   overlapMs: number;
   includedFiles: string[];
@@ -82,6 +85,7 @@ export interface AgentLive {
   working: boolean;
   steps: string[];
   file: { path: string; content: string } | null;
+  files: string[];
   says: string;
   actions: string[];
   updatedAt: string;

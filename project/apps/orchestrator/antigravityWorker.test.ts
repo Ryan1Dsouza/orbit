@@ -43,7 +43,7 @@ function setup(agent: (req: AcpRunRequest) => Partial<AcpRunResult>) {
     if (String(input).endsWith("/api/tags")) return Response.json({ models: [{ name: "qwen3.5:4b", size: 1 }] });
     const system = (JSON.parse(String(init?.body)) as { messages: { content: string }[] }).messages[0]!.content;
     const content = system.startsWith("Classify") ? '{"userInterface":false,"server":false,"storage":false,"otherParts":[]}'
-      : system.includes("project manager") ? PLAN : system.startsWith("You review") ? "VERDICT: APPROVED" : REPLY;
+      : system.includes("project manager") ? PLAN : system.startsWith("You review") ? '{"findings":[]}' : REPLY;
     return Response.json({ message: { content }, done_reason: "stop" });
   };
   const handler = createWorkerHandler({

@@ -1,8 +1,8 @@
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AgentPanels, roleName } from "./AgentPanels";
-import { PagePreview } from "./PagePreview";
-import { CodeView } from "./CodeView";
+import { Workbench } from "./Workbench";
+import { ClaudeReview, TeamReview } from "./OutsideHelp";
 import { LiveTerminal } from "./LiveTerminal";
 import { OfflinePlan } from "./OfflinePlan";
 import { PlanReady } from "./PlanReady";
@@ -41,8 +41,8 @@ function modelOf(id: string | null | undefined): { name: string; place: string }
 }
 
 /** One project run, from the proposed plan to the merged result. Everything shown is read from the worker. */
-export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; runId: string | null; onSelect: (runId: string | null) => void; onMerged: () => void }) {
-  const { call, projectRoot, runId, onSelect, onMerged } = props;
+export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; runId: string | null; onSelect: (runId: string | null) => void; onMerged: () => void; onSetUpClaude: () => void }) {
+  const { call, projectRoot, runId, onSelect, onMerged, onSetUpClaude } = props;
   const [run, setRun] = useState<ProjectRun | null>(null);
   const [messages, setMessages] = useState<ProjectMessage[]>([]);
   const [runs, setRuns] = useState<{ runId: string; goal: string; status: RunStatus }[]>([]);
@@ -52,6 +52,7 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [diff, setDiff] = useState("");
   const [agents, setAgents] = useState<Record<string, AgentLive>>({});
+  const [seen, setSeen] = useState<Record<string, string>>({});
   const [opened, setOpened] = useState<string | null>(null);
   const [picked, setPicked] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -82,8 +83,10 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
     setDraft(null);
     setDiff("");
     setAgents({});
+    setSeen({});
     if (runId) call<{ agents: AgentLive[] }>("project.live", { runId }).then((r) => {
       if (current.current === runId) setAgents((now) => ({ ...Object.fromEntries(r.agents.map((a) => [a.key, a])), ...now }));
+      if (current.current === runId) setSeen((now) => ({ ...Object.fromEntries(r.agents.flatMap((a) => (a.file ? [[a.file.path, a.file.content]] : []))), ...now }));
     }).catch(() => { });
     setOpened(null);
     setPicked(null);
@@ -103,6 +106,7 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
       if (ev.payload?.type === "agent_live" && ev.payload.runId === runId) {
         const a = ev.payload as AgentLive;
         setAgents((now) => ({ ...now, [a.key]: a }));
+        if (a.file) setSeen((now) => (now[a.file!.path] === a.file!.content ? now : { ...now, [a.file!.path]: a.file!.content }));
         return;
       }
       if (ev.payload?.type !== "project_message" || ev.payload.runId !== runId || timer) return;
@@ -164,6 +168,7 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
   const proposing = run.status === "awaiting_plan_approval";
   const open = run.questions.filter((q) => q.answer === null);
   const stage = stageOf(run, messages);
+  const stillOpen = run.openFindings ?? [];
   const lastReview = [...messages].reverse().find((m) => m.type.startsWith("REVIEW_"));
   const reviewing = run.status === "running" && lastReview?.type === "REVIEW_REQUESTED" && lastReview.recipient !== "user";
   const imported = run.planSource === "offline" ? /The file says (\S+) made/.exec(run.planNotes[0] ?? "")?.[1] : undefined;
@@ -225,9 +230,8 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
         ))}
       </div>}
 
-      {!proposing && plan && !["cancelled", "failed"].includes(run.status) && <PagePreview key={run.runId} call={call} runId={run.runId} status={run.status} server={Boolean(plan.launch)} expected={plan.tasks.some((t) => t.files.some((f) => /\.html$/i.test(f)))} />}
-
       {proposing && plan && <PlanReady plan={plan} edited={draft !== null} degraded={run.planSource === "degraded"} busy={busy} modelName={(id) => modelOf(id)?.name ?? "Relay picks the model"} onApprove={approve} onDetails={() => board.current?.scrollIntoView({ block: "start" })} />}
+      {plan && <Workbench key={run.runId} call={call} run={run} tasks={plan.tasks} launch={plan.launch} agents={agents} seen={seen} diff={diff} />}
       {(!proposing || run.planSource === "degraded") && <div className={`notice ${RUN_NOTICE[run.status] ?? ""}`} role="status">
         <strong className="sentence">{words(run.status)}.</strong> {run.summary}
         {run.planSource === "degraded" && <div><strong>This is not a real plan.</strong> {run.planNotes[0]}</div>}
@@ -257,7 +261,7 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
 
       {plan && (
         <details className="run-more" open={!isWorking(run.status)}>
-          <summary>Tasks and all code</summary>
+          <summary>Tasks</summary>
           <div className="run-board" ref={board}>
             <ul className="run-lanes" aria-label="Tasks">
               {plan.tasks.map((t) => {
@@ -299,7 +303,6 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
                 );
               })}
             </ul>
-            <CodeView diff={diff} prefer={shownTask ? (diff ? [...(run.tasks[shownTask.id]?.changedFiles ?? []), ...shownTask.files] : shownTask.files) : []} empty={proposing ? "The code appears here once you approve the plan and the first task passes its checks." : "No code yet. Each file appears here as soon as it passes Relay's checks."} />
           </div>
           <details>
             <summary>About this plan</summary>
@@ -365,18 +368,25 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
           <div className="hint">{run.tests.commandLabel}: {run.tests.passed ? "passed" : "failed"} on the combined work (exit {run.tests.exitCode ?? "none"}).</div>
           {run.launch && <div className="hint">{run.launch.command}: {run.launch.detail}</div>}
           {run.testsRevised.length > 0 && <div className="notice notice-warn">These tests were edited after they first failed. Check that they still test the right thing: {run.testsRevised.join(", ")}</div>}
-          {run.review
-            ? <div className={`notice ${run.review.verdict === "approved" ? "notice-ok" : "notice-warn"}`}><strong>Review by {run.review.employeeId}: {words(run.review.verdict)}.</strong>{Object.values(run.tasks).some((t) => t.employeeId === run.review!.employeeId) && " This employee also built part of the work, so the review is not independent."}<pre className="run-pre">{run.review.text}</pre></div>
-            : <div className="hint">No review was completed.</div>}
+          {!run.review && <div className="hint">No review was completed.</div>}
           {run.includedFiles.length > 0 && <div className="hint">Files: <code>{run.includedFiles.join(", ")}</code></div>}
         </div>
       )}
+      {run.review && !isWorking(run.status) && (
+        <TeamReview review={run.review} name={modelOf(run.review.employeeId)?.name ?? run.review.employeeId} builtPart={builders.includes(run.review.employeeId)}
+          open={run.status === "awaiting_merge_approval" ? stillOpen.length : 0} busy={busy}
+          onFix={() => void act(() => call("project.resume", { runId, requirement: `Fix these problems found in review: ${stillOpen.map((f) => `${f.file}: ${f.problem}`).join(" ")}`.slice(0, 2_000) }))} />
+      )}
+      {run.status === "awaiting_merge_approval" && diff && (
+        <ClaudeReview call={call} projectRoot={run.projectRoot} workflowId={runId} goal={run.goal} diff={diff} busy={busy} onSetUp={onSetUpClaude}
+          onFix={(problems) => void act(() => call("project.resume", { runId, requirement: `Fix these problems found in review: ${problems}`.slice(0, 2_000) }))} />
+      )}
       {run.status === "awaiting_merge_approval" && (
-        <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void act(async () => {
-          const res = await call<{ status: string; message: string }>("project.merge", { runId, humanApproved: true });
+        <button type="button" className={stillOpen.length ? "btn" : "btn btn-primary"} disabled={busy} onClick={() => void act(async () => {
+          const res = await call<{ status: string; message: string }>("project.merge", { runId, humanApproved: true, acceptFindings: stillOpen.length > 0 });
           if (res.status !== "applied" && res.status !== "already_merged") throw new Error(res.message);
           onMerged();
-        })}>Approve and merge into my project</button>
+        })}>{stillOpen.length ? "Merge anyway" : "Approve and merge into my project"}</button>
       )}
       {run.status === "completed" && (
         <div className="notice notice-ok">

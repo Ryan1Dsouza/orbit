@@ -2,8 +2,8 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { Brain, type BrainAsk, type BrainAttempt, type BrainReply, type ModelCall, type ModelRoute } from "./brain.js";
-import { taskLanguage, type EmployeeRegistry, type EmployeeView } from "./employees.js";
+import { Brain, parseJsonReply, type BrainAsk, type BrainAttempt, type BrainReply, type ModelCall, type ModelRoute } from "./brain.js";
+import { taskLanguage, type EmployeeRegistry, type EmployeeProfile, type EmployeeView } from "./employees.js";
 import { classifyFailure, CutOffError, type FailureKind } from "./failures.js";
 import { checkLaunch, type LaunchCheck } from "./launchCheck.js";
 import { approveMergeCandidate } from "./parallelRunner.js";
@@ -19,6 +19,8 @@ import {
   PlanDraftSchema,
   prerequisites,
   sharedFiles,
+  namedCode,
+  ownerForNew,
   validatePlan,
   type Contract,
   type PlanDraft,
@@ -28,6 +30,8 @@ import {
 import { redactSecrets } from "./redact.js";
 import type { SessionSupervisor } from "./sessions.js";
 import type { RelayStore, TeamBusMessage } from "./store.js";
+import { failingTests, testCheckPrompt, TestCheckSchema, type FailingTest, type TestCheck } from "./testCheck.js";
+import { describeFindings, reviewPrompt, ReviewSchema, type Finding } from "./review.js";
 import { LiveFeed, type AgentLive } from "./liveFeed.js";
 import { pageIn } from "./projectPreview.js";
 import { EDITS_IN_PLACE } from "./antigravityWorker.js";
@@ -131,6 +135,9 @@ export interface ProjectRunState {
   requirements: string[];
   tasks: Record<string, TaskState>;
   questions: RunQuestion[];
+  /** What the reviewer says must be fixed and is still open. */
+  openFindings?: Finding[];
+  reviewRounds?: number;
   /** Tasks whose employee the user chose while editing the plan. */
   handPicked?: string[];
   integration: ManagedWorktree | null;
@@ -142,7 +149,7 @@ export interface ProjectRunState {
   /** Test files edited after they first failed. Shown to the user: check these are not weaker. */
   testsRevised: string[];
   launch: LaunchCheck | null;
-  review: { employeeId: string; verdict: "approved" | "changes_requested"; text: string } | null;
+  review: { employeeId: string; verdict: "approved" | "changes_requested"; text: string; /** Missing in runs saved by an older Relay. */ findings?: Finding[]; /** True when a stand-in reviewed, whose opinion does not hold work back. */ advisory?: boolean } | null;
   maxObservedWorkers: number;
   overlapMs: number;
   /** Read by the merge gate. */
@@ -153,7 +160,7 @@ export interface ProjectRunState {
   updatedAt: string;
 }
 
-const LIMITS = { attemptsPerTask: 8, tryPerEmployee: 3, questionsPerTask: 2, contractChanges: 3, repairRounds: 5 };
+const LIMITS = { attemptsPerTask: 8, tryPerEmployee: 3, questionsPerTask: 2, contractChanges: 3, repairRounds: 5, reviewRounds: 2 };
 
 const id = (prefix: string) => `${prefix}-${Date.now().toString(36)}-${randomBytes(3).toString("hex")}`;
 const clip = (s: string, n: number) => (s.length <= n ? s : `${s.slice(0, Math.floor(n * 0.6))}\n…\n${s.slice(-Math.floor(n * 0.4))}`);
@@ -231,7 +238,7 @@ function sendFile(res, pathname) {        // serves files from public/, "/" is i
 // An uncaught error ends the server, so keep this try/catch. Write your routes in handle(req, res, pathname).
 const server = http.createServer(async (req, res) => {
   try { await handle(req, res, new URL(req.url, "http://localhost").pathname); }
-  catch (err) { if (!res.headersSent) send(res, err.status ?? 500, { error: err.status ? err.message : "Internal server error" }); }
+  catch (err) { if (!err.status) console.error(err); if (!res.headersSent) send(res, err.status ?? 500, { error: err.status ? err.message : "Internal server error" }); }
 });
 server.listen(Number(process.env.PORT ?? 3000));
 // New ids: import { randomUUID } from "node:crypto"; never count by hand.
@@ -479,6 +486,7 @@ export class ProjectRunner {
       t.error = null;
     }
     s.repairRounds = 0;
+    s.reviewRounds = 0;
     s.status = "running";
     this.launchWork(s, async (live) => {
       if (added) await this.reopenFor(s, added, live.controller.signal);
@@ -543,8 +551,9 @@ export class ProjectRunner {
     }
   }
 
-  merge(runId: string): ApplyWorktreeResult {
+  merge(runId: string, acceptFindings = false): ApplyWorktreeResult {
     const s = this.idle(runId, ["awaiting_merge_approval", "completed"]);
+    if (s.status !== "completed" && s.openFindings?.length && !acceptFindings) throw new Error(`The reviewer still sees ${s.openFindings.length} problem(s). Ask the team to fix them, or choose to merge anyway.`);
     const result = approveMergeCandidate(this.o.store, {
       runId, repoRoot: s.projectRoot, candidatePath: s.candidatePath ?? "", includedFiles: s.includedFiles,
       expectedBaseHeadSha: s.baseHeadSha ?? "", humanApproved: true,
@@ -644,6 +653,7 @@ export class ProjectRunner {
       roles: this.o.registry.settings().roles,
       goal: s.goal,
       employeeIds: staff.map((e) => e.id),
+      hasFile: (file: string) => existsSync(path.join(s.projectRoot, file)),
       hasTypeScript: /"typescript"\s*:/.test(readText(path.join(s.projectRoot, "package.json"))),
       hasTests: scanWorkspaceContext(s.projectRoot, { maxFiles: 400, maxBytesPerFile: 200, maxTotalBytes: 200_000 }).files.some((f) => isTestPath(f.relPath)),
     };
@@ -719,7 +729,7 @@ export class ProjectRunner {
           dependsOn: [], contracts: [], acceptance: ["The goal is met and covered by passing tests"], complexity: "large",
         }],
       };
-      await this.propose(s, validatePlan(draft, env).plan!, "degraded", [`No Brain produced a usable plan (${reply.reason}). This is a single generic task, not a real plan. Edit it, or cancel and fix the Brain.`]);
+      await this.propose(s, validatePlan(draft, { ...env, settleOverlaps: true }).plan!, "degraded", [`No Brain produced a usable plan (${reply.reason}). This is a single generic task, not a real plan. Edit it, or cancel and fix the Brain.`]);
     }
   }
 
@@ -888,7 +898,11 @@ export class ProjectRunner {
       st.worktree = fresh;
     }
     const wt = st.worktree;
-    const failedHere = new Set<string>();
+    // Work that comes back stays with whoever solved it, not with someone who could not.
+    const solver = st.attempts.filter((a) => a.outcome === "accepted").at(-1)?.employeeId;
+    const accepted = new Set(st.attempts.filter((a) => a.outcome === "accepted").map((a) => a.employeeId));
+    let failedHere = new Set(solver && !s.handPicked?.includes(task.id) ? st.attempts.filter((a) => a.outcome === "rejected" && !accepted.has(a.employeeId)).map((a) => a.employeeId) : []);
+    const failedBefore = failedHere.size;
     let employee: EmployeeView | null = null;
     let sessionId = "";
     let triesLeft = 0;
@@ -913,7 +927,13 @@ export class ProjectRunner {
         return this.giveUp(s, task, `No acceptable result after ${LIMITS.attemptsPerTask} attempts. ${st.feedback.at(-1) ?? ""}`);
       }
       if (!employee) {
-        const pick = await this.o.registry.select(task, { exclude: failedHere, byHand: s.handPicked?.includes(task.id) });
+        let pick = await this.o.registry.select(task, { exclude: failedHere, byHand: s.handPicked?.includes(task.id) });
+        // When everyone with this role has failed, whoever fixes code for the team takes over.
+        if (!pick.employee && failedHere.size > 0) pick = await this.o.registry.select({ ...task, role: "debugger" }, { exclude: failedHere });
+        if (!pick.employee && failedBefore > 0 && failedHere.size === failedBefore) {
+          failedHere = new Set();
+          pick = await this.o.registry.select(task, { byHand: s.handPicked?.includes(task.id) });
+        }
         if (!pick.employee) {
           const last = st.attempts.at(-1);
           return this.giveUp(s, task, failedHere.size > 0 ? `${last?.detail ?? "The assigned employee failed."} No other employee is available. ${pick.reason}` : pick.reason);
@@ -1024,7 +1044,7 @@ export class ProjectRunner {
       const problems = this.accept(s, task, wt, reply, context.shown);
       const diff = getWorktreeDiff(wt).changedFiles;
       if (problems.length === 0) {
-        const later = (rel: string) => s.plan!.tasks.some((t) => t.id !== task.id && s.tasks[t.id]!.status !== "done" && ownsFile(t.files, rel));
+        const later = (rel: string) => s.plan!.tasks.some((t) => t.id !== task.id && (s.tasks[t.id]!.status !== "done" ? ownsFile(t.files, rel) : s.tasks[t.id]!.changedFiles.includes(rel)));
         const check = checkFiles(wt.worktreePath, task, diff.length > 0 ? diff : reply.edits.length > 0 ? st.changedFiles : [], later);
         problems.push(...check.problems);
         const entry = s.plan!.launch;
@@ -1364,6 +1384,7 @@ ${inPlace ? editRules : replyRules(task.files)}`;
 
     await this.reviewCombined(s, signal);
     if (signal.aborted) return true;
+    if (s.openFindings?.length && this.sendFindingsBack(s)) return false;
     s.candidatePath = root;
     s.includedFiles = committedFiles(s.integration!, s.baseHeadSha!);
     s.candidateHash = hashCandidate(root, s.baseHeadSha!, s.includedFiles);
@@ -1373,9 +1394,39 @@ ${inPlace ? editRules : replyRules(task.files)}`;
       return true;
     }
     s.status = "awaiting_merge_approval";
-    s.summary = `${s.tests.commandLabel} passed on the combined work (${s.includedFiles.length} files). Ready for you to review and merge.`;
+    s.summary = `${s.tests.commandLabel} passed on the combined work (${s.includedFiles.length} files). ${s.openFindings?.length ? `The reviewer still sees ${s.openFindings.length} problem(s) that should be fixed before you merge.` : "Ready for you to review and merge."}`;
     this.say(s, "REVIEW_REQUESTED", "relay", "user", null, s.summary);
     return true;
+  }
+
+  /** Whether a failing check follows from the contract. Asked of the team's reviewer when it did not write the test, otherwise of the Brain. */
+  private async checkTest(s: ProjectRunState, t: FailingTest, author: string | null, signal: AbortSignal): Promise<TestCheck | null> {
+    const prompt = testCheckPrompt(s.plan!.contracts, s.requirements, t);
+    const { employee } = await this.o.registry.select({ role: "reviewer", files: [], employeeId: null }, author ? { exclude: new Set([author]) } : {});
+    if (employee?.roles.includes("reviewer")) {
+      const live = this.feed.open(s.runId, { key: "review", role: "reviewer", title: "Checking a test against the plan", employeeId: employee.id });
+      try {
+        const { text } = await this.o.call({
+          route: employee, system: `${prompt.system}\nUse exactly these keys: agreed, checked, verdict. Do not use any tools.`, user: prompt.user,
+          signal, timeoutMs: 90_000, maxOutputTokens: 400, jsonSchema: z.toJSONSchema(TestCheckSchema),
+        });
+        const p = TestCheckSchema.safeParse(parseJsonReply(text));
+        if (p.success) return p.data;
+      } catch {
+        // The Brain answers instead.
+      } finally {
+        live.done();
+      }
+      if (signal.aborted) return null;
+    }
+    const reply = await this.askBrain<TestCheck>(s, "Checking a test against the plan", {
+      ...prompt, schema: TestCheckSchema, signal, maxOutputTokens: 400,
+      check: (v) => {
+        const p = TestCheckSchema.safeParse(v);
+        return p.success ? { value: p.data } : { problems: ["Return agreed, checked and verdict."] };
+      },
+    });
+    return reply.ok ? reply.value : null;
   }
 
   private async assignRepair(
@@ -1391,21 +1442,46 @@ ${inPlace ? editRules : replyRules(task.files)}`;
     const tries = (t: PlanTask) => (signature ? (s.blamed ?? []).filter((b) => b.failure === signature && b.taskId === t.id).length : 0);
     const tired = tasks.filter((t) => tries(t) >= 2);
     const untried = tasks.filter((t) => tries(t) < 2 && mentioned(t) > 0);
-    const candidates = tired.length > 0 && untried.length > 0 ? untried : tasks;
+    let candidates: readonly PlanTask[] = tired.length > 0 && untried.length > 0 ? untried : tasks;
     const history = candidates === tasks ? "" : `\n\nALREADY TRIED: ${tired.map((t) => t.id).join(", ")} changed the code for this twice and the same tests still fail. Look for the mistake in the other files, and check each failing line against the contract.`;
+    // Before anyone's code is blamed: does the plan even ask for what the failing test wants?
+    let agreedTests = "";
+    const failing = s.plan!.contracts.length > 0 ? failingTests(root, failure) : [];
+    const author = tasks.find((t) => failing[0] && ownsFile(t.files, failing[0].file));
+    if (author && tries(author) < 2) {
+      const wrong: string[] = [];
+      let matching = 0;
+      for (const f of failing.filter((x) => ownsFile(author.files, x.file))) {
+        const c = await this.checkTest(s, f, s.tasks[author.id]!.employeeId, signal);
+        if (signal.aborted) return { taskId: author.id, instruction: "" };
+        if (c?.verdict === "contradicts") wrong.push(`${f.file}:${f.line} \`${f.check}\` contradicts the contract. The contract says: ${c.agreed.slice(0, 300)}`);
+        else if (c?.verdict === "matches") matching += 1;
+      }
+      if (wrong.length > 0) {
+        if (signature) s.blamed = [...(s.blamed ?? []), { failure: signature, taskId: author.id }].slice(-40);
+        this.say(s, "TEST_QUESTIONED", "brain", s.tasks[author.id]!.employeeId ?? "team", author.id, `The failing test does not match the plan, so the test is corrected and not the code. ${wrong.join(" ")}`);
+        return { taskId: author.id, instruction: `The test is wrong, not the program. ${wrong.join("\n")}\nRewrite these checks so that they require what the contract says. Correct every later line of the same test that relies on the same mistake. Keep the number of checks.` };
+      }
+      if (failing.length > 0 && matching === failing.length) {
+        // Correct tests stay as they are, however often the code fails them.
+        agreedTests = `\n\nCHECKED: the failing lines ask for what the contract says, so ${author.id} is right and other code is wrong.`;
+        const code = (list: readonly PlanTask[]) => list.filter((t) => t.id !== author.id);
+        candidates = code(candidates).length > 0 ? code(candidates) : code(tasks).length > 0 ? code(tasks) : tasks;
+      }
+    }
     const code = relevantFiles(
       scanWorkspaceContext(root, { maxFiles: 200, maxBytesPerFile: 12_000, maxTotalBytes: 400_000 }).files.filter((f) => !f.truncated),
       { files: tasks.flatMap(filesOf).filter((f) => /\.[cm]?js$/.test(f)), title: "", description: "" }, [], 20_000,
     );
     const reply = await this.askBrain<{ taskId: string; instruction: string }>(s, "Finding the cause of a failure", {
-      ...repairPrompt({ contracts: s.plan!.contracts, tasks: tasks.map((t) => ({ id: t.id, files: filesOf(t) })), code: code.text, failure: failure + history }),
+      ...repairPrompt({ contracts: s.plan!.contracts, tasks: tasks.map((t) => ({ id: t.id, files: filesOf(t) })), code: code.text, failure: failure + agreedTests + history }),
       schema: RepairSchema, signal, maxOutputTokens: REPAIR_TOKENS,
       check: (v) => {
         const p = RepairSchema.safeParse(v);
         return p.success && candidates.some((t) => t.id === p.data.taskId) ? { value: p.data } : { problems: [`taskId must be one of: ${candidates.map((t) => t.id).join(", ")}.`] };
       },
     });
-    const fallback = candidates.some((t) => t.id === currentTaskId) ? currentTaskId! : candidates === tasks ? guess.id : candidates[0]!.id;
+    const fallback = candidates.some((t) => t.id === currentTaskId) ? currentTaskId! : candidates === tasks ? guess.id : (candidates.find((t) => t.id === guess.id) ?? candidates[0]!).id;
     const chosen = reply.ok ? reply.value : { taskId: fallback, instruction: "" };
     if (signature) s.blamed = [...(s.blamed ?? []), { failure: signature, taskId: chosen.taskId }].slice(-40);
     return chosen;
@@ -1413,29 +1489,71 @@ ${inPlace ? editRules : replyRules(task.files)}`;
 
   private async reviewCombined(s: ProjectRunState, signal: AbortSignal): Promise<void> {
     const builders = new Set(Object.values(s.tasks).flatMap((t) => (t.employeeId ? [t.employeeId] : [])));
-    const pick = await this.o.registry.select({ role: "reviewer", files: [], employeeId: null }, { avoid: builders });
-    if (!pick.employee) {
-      this.say(s, "REVIEW_SKIPPED", "relay", "user", null, `Nobody was available to review. ${pick.reason}`);
-      return;
+    const failed = new Set<string>();
+    // A reviewer that has reached its limit is replaced once.
+    while (failed.size < 2 && !signal.aborted) {
+      const pick = await this.o.registry.select({ role: "reviewer", files: [], employeeId: null }, { avoid: builders, exclude: failed });
+      if (!pick.employee) {
+        this.say(s, "REVIEW_SKIPPED", "relay", "user", null, `Nobody was available to review. ${pick.reason}`);
+        return;
+      }
+      if (await this.reviewBy(s, pick.employee, signal)) return;
+      failed.add(pick.employee.id);
     }
-    const reviewer = pick.employee;
+  }
+
+  private async reviewBy(s: ProjectRunState, reviewer: EmployeeProfile, signal: AbortSignal): Promise<boolean> {
     const diff = getWorktreeDiff({ ...s.integration!, baseHeadSha: s.baseHeadSha! }).diffText;
     this.say(s, "REVIEW_REQUESTED", "brain", reviewer.id, null, "Review the combined change.");
     const live = this.feed.open(s.runId, { key: "review", role: "reviewer", title: "Reviewing the change", employeeId: reviewer.id });
     try {
       const { text } = await this.o.call({
-        route: reviewer, signal, onLive: live.onLive, timeoutMs: this.o.workerTimeoutMs ?? 240_000, maxOutputTokens: 700,
-        system: "You review a teammate's finished change. Start with `VERDICT: APPROVED` or `VERDICT: CHANGES_REQUESTED`. Then list at most five concrete defects with file names: contract mismatches, broken behavior, missing requirements, unsafe input handling. Do not praise or restate the code.",
-        user: [`GOAL: ${s.goal}`, ...s.requirements.map((r) => `REQUIREMENT: ${r}`), s.plan!.contracts.map(describeContract).join("\n\n"), `TESTS: passed`, clip(diff, Math.min(30_000, ((reviewer.contextTokens ?? 24_000) - 3_000) * 3))].join("\n\n"),
+        route: reviewer, signal, timeoutMs: this.o.workerTimeoutMs ?? 240_000, maxOutputTokens: 1_500, jsonSchema: z.toJSONSchema(ReviewSchema),
+        ...reviewPrompt({ goal: s.goal, requirements: s.requirements, contracts: s.plan!.contracts, earlier: s.openFindings ?? [], diff: clip(diff, Math.min(60_000, ((reviewer.contextTokens ?? 24_000) - 3_000) * 3)) }),
       });
-      const approved = /VERDICT\s*:\s*APPROVED/i.test(text) && !/VERDICT\s*:\s*CHANGES_REQUESTED/i.test(text);
-      s.review = { employeeId: reviewer.id, verdict: approved ? "approved" : "changes_requested", text: clip(redactSecrets(text), 3_000) };
+      const parsed = ReviewSchema.safeParse(parseJsonReply(text));
+      if (!parsed.success) throw new Error("The review was not in the agreed form.");
+      const findings = parsed.data.findings;
+      // Only someone chosen as reviewer can hold work back. A stand-in's opinion is shown, not enforced: small models see problems that are not there.
+      const blocking = reviewer.roles.includes("reviewer") ? findings.filter((f) => f.severity === "blocking") : [];
+      s.openFindings = blocking;
+      const clean = findings.map((f): Finding => ({ severity: f.severity, file: redactSecrets(f.file), problem: clip(redactSecrets(f.problem), 1_000), evidence: clip(redactSecrets(f.evidence), 400) }));
+      const shown = redactSecrets(describeFindings(findings));
+      live.onLive({ kind: "text", text: shown });
+      s.review = { employeeId: reviewer.id, verdict: findings.some((f) => f.severity === "blocking") ? "changes_requested" : "approved", text: clip(shown, 3_000), findings: clean, advisory: !reviewer.roles.includes("reviewer") };
       this.say(s, "REVIEW_COMPLETED", reviewer.id, "user", null, s.review.text, { verdict: s.review.verdict });
+      return true;
     } catch (err) {
-      if (!signal.aborted) this.say(s, "REVIEW_SKIPPED", "relay", "user", null, `The review failed: ${message(err)}`);
+      if (!signal.aborted) this.say(s, "REVIEW_SKIPPED", "relay", "user", null, `The review by ${reviewer.label} failed: ${message(err)}`);
+      return false;
     } finally {
       live.done();
     }
+  }
+
+  /** Sends what the reviewer must see fixed to the owners of those files. Returns false when there is nothing to send. */
+  private sendFindingsBack(s: ProjectRunState): boolean {
+    if ((s.reviewRounds ?? 0) >= LIMITS.reviewRounds) return false;
+    const byOwner = new Map<string, Finding[]>();
+    for (const f of s.openFindings ?? []) {
+      const file = f.file.replace(/\\/g, "/").replace(/^\.\//, "").replace(/:\d+.*$/, "");
+      const owner = s.plan!.tasks.find((t) => s.tasks[t.id]!.changedFiles.includes(file)) ?? s.plan!.tasks.find((t) => ownsFile(t.files, file)) ?? this.adopt(s, file);
+      if (owner) byOwner.set(owner.id, [...(byOwner.get(owner.id) ?? []), f]);
+    }
+    if (byOwner.size === 0) return false;
+    s.reviewRounds = (s.reviewRounds ?? 0) + 1;
+    for (const [taskId, list] of byOwner) {
+      this.reopen(s, taskId, `The reviewer found problems that must be fixed. The tests passed, so keep everything that works:\n${describeFindings(list)}`);
+    }
+    return true;
+  }
+
+  /** A file that the goal names and nobody wrote gets an owner, so a finding about it can be fixed. */
+  private adopt(s: ProjectRunState, file: string): PlanTask | undefined {
+    if (!namedCode(s.goal).includes(file) || existsSync(path.join(s.projectRoot, file))) return undefined;
+    const owner = ownerForNew(s.plan!.tasks, file);
+    owner?.files.push(file);
+    return owner;
   }
 
   /** After a merge, keeps what later runs in this project should know. */

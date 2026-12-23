@@ -16,7 +16,7 @@ const BUILT_IN = new Set(["architect", "frontend", "backend", "database", "gener
 const buildRoles = (s: TeamSettings) => s.roles.map((r) => r.id).filter((r) => r !== "reviewer");
 
 /** Who works for Relay, what has been observed about them, and which model plans. */
-export function EmployeesPanel({ call, inTauri, onAddEndpoint }: { call: WorkerCall; inTauri: boolean; onAddEndpoint: () => void }) {
+export function EmployeesPanel({ call, inTauri, onAddEndpoint, setUp = null }: { /** A tool to connect right away. */ setUp?: string | null; call: WorkerCall; inTauri: boolean; onAddEndpoint: () => void }) {
   const [employees, setEmployees] = useState<Employee[] | null>(null);
   const [settings, setSettings] = useState<TeamSettings | null>(null);
   const [brain, setBrain] = useState<BrainSettings | null>(null);
@@ -173,7 +173,7 @@ export function EmployeesPanel({ call, inTauri, onAddEndpoint }: { call: WorkerC
         </form>
       </details>
 
-      <details className="fold">
+      <details className="fold" open={Boolean(setUp) || undefined}>
         <summary>Models <span>{ready.length} on, {employees.length - ready.length} off</span></summary>
       <div className="section-head">
         <p className="hint">Connect a cloud model with your own API key, then turn it on to let it join the team. Cloud models may have limits or cost money.</p>
@@ -209,7 +209,7 @@ export function EmployeesPanel({ call, inTauri, onAddEndpoint }: { call: WorkerC
                 else await load();
               }} />
             )}
-            {hasSetup(e) && <ToolSetup employee={e} allowPaid={settings.allowPaid} inTauri={inTauri} call={call} onTurnOn={() => save(e, { enabled: true })} joined={employees.some((x) => x.provider === "antigravity" && x.connection === "autonomous" && x.enabled)} onJoined={async () => { await load(); }} />}
+            {hasSetup(e) && <ToolSetup employee={e} startOpen={setUp === e.provider} allowPaid={settings.allowPaid} inTauri={inTauri} call={call} onTurnOn={() => save(e, { enabled: true })} joined={employees.some((x) => x.provider === "antigravity" && x.connection === "autonomous" && x.enabled)} onJoined={async () => { await load(); }} />}
             {e.connection === "autonomous" && (
               <details>
                 <summary>Roles and options</summary>

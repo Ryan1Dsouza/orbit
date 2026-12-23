@@ -5,7 +5,7 @@ interface Look { url: string | null; version: string; from: "task" | "combined" 
 const FROM = { task: "This is a draft. The team is still changing it.", combined: "This is the team's combined work. It is not in your project yet.", project: "This is the version in your project." };
 
 /** The page the team is making, reloaded whenever its files change. */
-export function PagePreview({ call, runId, status, expected, server }: { call: WorkerCall; runId: string; status: RunStatus; /** The plan includes a page. */ expected: boolean; /** The page needs the project's own server to work fully. */ server: boolean }) {
+export function PagePreview({ call, runId, status, expected, server, onPage }: { call: WorkerCall; runId: string; status: RunStatus; /** Hears whether there is a page to show. */ onPage: (has: boolean) => void; /** The plan includes a page. */ expected: boolean; /** The page needs the project's own server to work fully. */ server: boolean }) {
   const [look, setLook] = useState<Look | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -42,7 +42,10 @@ export function PagePreview({ call, runId, status, expected, server }: { call: W
     }
   };
 
-  if (!look?.url && !look?.canStart && !expected) return null;
+  const has = Boolean(look?.url || look?.canStart);
+  useEffect(() => onPage(has), [onPage, has]);
+
+  if (!has && !expected) return null;
   return (
     <section className="page-preview" aria-label="Preview">
       <header>

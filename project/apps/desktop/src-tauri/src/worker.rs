@@ -239,9 +239,10 @@ impl WorkerManager {
         emitter: Option<DiagnosticEmitter>,
         prompt_emitter: Option<PromptEventEmitter>,
     ) -> Self {
+        let node_binary = resolve_node(resource_dir.as_deref());
         let worker_script = resolve_worker_script(resource_dir);
         let mgr = Self::with_config(
-            "node".to_string(),
+            node_binary,
             worker_script,
             emitter,
             DEFAULT_PING_TIMEOUT,
@@ -789,7 +790,9 @@ impl WorkerManager {
             | "project.get"
             | "project.diff"
             | "project.live"
-            | "project.look"
+            | "project.needs"
+            | "project.getModel"
+            | "project.getTool"
             | "project.pause"
             | "project.cancel"
             | "project.answer"
@@ -1030,6 +1033,24 @@ fn spawn_stderr_reader(
     });
 }
 
+/// Windows' long-path prefix is valid for Rust but confuses Node when it appears in a script path.
+fn plain_path(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
+        Some(rest) if !rest.starts_with("UNC") => PathBuf::from(rest),
+        _ => path,
+    }
+}
+
+/// The installer carries its own Node, so people do not need to install one. During development the one on PATH is used.
+pub fn resolve_node(resource_dir: Option<&Path>) -> String {
+    let name = if cfg!(windows) { "node.exe" } else { "node" };
+    resource_dir
+        .map(|dir| dir.join("node").join(name))
+        .filter(|node| !cfg!(debug_assertions) && node.is_file())
+        .map(|node| plain_path(node).to_string_lossy().into_owned())
+        .unwrap_or_else(|| "node".to_string())
+}
+
 pub fn resolve_worker_script(resource_dir: Option<PathBuf>) -> PathBuf {
     let manifest_candidate = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -1038,14 +1059,15 @@ pub fn resolve_worker_script(resource_dir: Option<PathBuf>) -> PathBuf {
         .join("dist")
         .join("worker.js");
 
-    if manifest_candidate.is_file() {
+    // An installed app must never pick up the source folder of the computer it was built on.
+    if cfg!(debug_assertions) && manifest_candidate.is_file() {
         return manifest_candidate.canonicalize().unwrap_or(manifest_candidate);
     }
 
     if let Some(res_dir) = resource_dir {
         let res_candidate = res_dir.join("orchestrator").join("worker.js");
         if res_candidate.is_file() {
-            return res_candidate;
+            return plain_path(res_candidate);
         }
     }
 

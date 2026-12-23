@@ -8,6 +8,7 @@
     "test": "turbo run test",
     "kaggle:export": "pnpm --filter @relay/orchestrator build && node apps/orchestrator/dist/kaggleTools.js export",
     "kaggle:check": "pnpm --filter @relay/orchestrator build && node apps/orchestrator/dist/kaggleTools.js check",
+    "installer": "pnpm --filter @relay/desktop exec tauri build --config src-tauri/tauri.installer.conf.json",
     "desktop": "pnpm --filter @relay/orchestrator build && pnpm --filter @relay/desktop exec tauri dev"
   },
   "devDependencies": {
