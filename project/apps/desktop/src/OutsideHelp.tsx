@@ -1,10 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { errorText, type ProjectRun, type WorkerCall } from "./projectTypes";
 import { plainFile } from "./CodeView";
 import { FileBrowser } from "./Workbench";
-import type { StoredReviewFinding, StoredReviewShare } from "./types";
+import type { StoredReviewFinding, StoredReviewSession, StoredReviewShare } from "./types";
 
-export const CLAUDE_MESSAGE = "Use the relay-reviewer tools to list pending Relay reviews, review the newest one, and submit your findings.";
+export const CLAUDE_MESSAGE = "Use the relay-reviewer tools to list pending Relay reviews, review the newest one, and submit your findings. Then call relay_wait_for_next_review and do what it says until it tells you the review is finished.";
 export const EDITOR_MESSAGE = "Use the relay-ide tools to list the pending Relay tasks, read the task brief, and submit your code as a proposal. Do not edit any files directly.";
 /** The worker keeps this much of a shared change. */
 const SHARE_LIMIT = 60_000;
@@ -85,9 +85,11 @@ export function ClaudeReview({ call, projectRoot, workflowId, goal, diff, busy =
   onSetUp: () => void;
 }) {
   const [connected, setConnected] = useState<boolean | null>(null);
-  const [version, setVersion] = useState("");
-  const [share, setShare] = useState<StoredReviewShare | null>(null);
-  const [answer, setAnswer] = useState<StoredReviewFinding | null>(null);
+  const [print, setPrint] = useState({ of: "", version: "" });
+  /** Empty until the change on screen has its own fingerprint. */
+  const version = print.of === diff ? print.version : "";
+  const [known, setKnown] = useState<{ workflowId: string; share: StoredReviewShare | null; answer: StoredReviewFinding | null; session: StoredReviewSession | null } | null>(null);
+  const { share, answer, session } = known?.workflowId === workflowId ? known : { share: null, answer: null, session: null };
   const [opened, setOpened] = useState(true);
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -95,39 +97,39 @@ export function ClaudeReview({ call, projectRoot, workflowId, goal, diff, busy =
   const load = useCallback(async () => {
     const at = { projectRoot, workflowId };
     const [s, f] = await Promise.all([
-      call<{ shares: StoredReviewShare[] }>("review.share.list", at),
+      call<{ shares: StoredReviewShare[]; session: StoredReviewSession | null }>("review.share.list", at),
       call<{ findings: StoredReviewFinding[] }>("review.findings.list", at),
     ]);
     const newest = <T extends { createdAt: string }>(list: T[]) => [...list].sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0] ?? null;
     const last = newest(s.shares.filter((x) => x.workflowId === workflowId && x.status !== "revoked"));
-    setShare(last);
-    setAnswer(last ? newest(f.findings.filter((x) => x.shareId === last.id)) : null);
+    setKnown({ workflowId, share: last, answer: last ? newest(f.findings.filter((x) => x.shareId === last.id)) : null, session: s.session ?? null });
   }, [call, projectRoot, workflowId]);
 
   const check = useCallback(() => call<{ configuredInFile: boolean }>("review.claude.configPreview").then((r) => setConnected(r.configuredInFile)).catch(() => setConnected(false)), [call]);
   useEffect(() => {
-    setShare(null);
-    setAnswer(null);
+    setKnown(null);
     void check();
     void load().catch(() => { });
   }, [load, check]);
-  useEffect(() => { void fingerprint(diff).then(setVersion); }, [diff]);
+  useEffect(() => { void fingerprint(diff).then((v) => setPrint({ of: diff, version: v })); }, [diff]);
 
   const waiting = share?.status === "pending" && share.revisionHash === version;
+  const goesOn = session !== null && !session.ended;
   useEffect(() => {
-    if (!waiting) return;
+    if (!waiting && !goesOn) return;
     const t = setInterval(() => void load().catch(() => { }), 3_000);
     return () => clearInterval(t);
-  }, [waiting, load]);
+  }, [waiting, goesOn, load]);
 
   const text = forReview(diff);
-  const ask = async () => {
+  const ask = async (next = false) => {
     setSending(true);
     setError(null);
     try {
+      if (!next && share?.status === "pending") await call("review.share.revoke", { shareId: share.id, projectRoot });
       const res = await call<{ ok: boolean; error?: string; claudeOpened?: boolean }>("review.share.create", {
-        taskId: workflowId, workflowId, projectRoot, title: goal.slice(0, 120), revisionHash: version, diffText: text, openClaude: true,
-        contextSummary: `Goal: ${goal.slice(0, 2_000)}${text.length > SHARE_LIMIT ? "\nThe change is larger than what can be shared, so its end is missing. Do not report missing files." : ""}`,
+        taskId: workflowId, workflowId, projectRoot, title: goal.slice(0, 120), revisionHash: version, diffText: text, ...(next ? { continueSession: true } : { openClaude: true }),
+        contextSummary: `Goal: ${goal.slice(0, 2_000)}${next ? "\nThis is the next version after your last review. Check that the problems you reported are fixed, and look for new ones." : ""}${text.length > SHARE_LIMIT ? "\nThe change is larger than what can be shared, so its end is missing. Do not report missing files." : ""}`,
       });
       if (!res.ok) throw new Error(res.error ?? "The change could not be shared.");
       setOpened(res.claudeOpened !== false);
@@ -139,6 +141,19 @@ export function ClaudeReview({ call, projectRoot, workflowId, goal, diff, busy =
     }
   };
 
+  // Claude asked for the next version, so it goes there without another click.
+  const sentVersion = useRef("");
+  useEffect(() => {
+    const at = `${workflowId} ${version}`;
+    if (!version || !diff.trim() || busy || sending || !goesOn || !session?.waiting || session.pending || share?.revisionHash === version || sentVersion.current === at) return;
+    sentVersion.current = at;
+    void ask(true);
+  });
+  const stopWaiting = () => void call("review.share.revoke", { stopWaitingFor: workflowId }).then(load).catch((err: unknown) => setError(errorText(err)));
+  /** This version is one that Claude gets without a new message. */
+  const following = waiting && goesOn && session.reviews > 0;
+  const missed = following && !session.delivered && !session.waiting;
+
   const current = answer !== null && share?.revisionHash === version;
   const problems = [...(answer?.findings ?? [])].sort((a, b) => ORDER.indexOf(a.severity) - ORDER.indexOf(b.severity));
   const toFix = problems.filter((p) => p.severity === "high" || p.severity === "medium");
@@ -147,22 +162,28 @@ export function ClaudeReview({ call, projectRoot, workflowId, goal, diff, busy =
     <section className="helper" aria-label="Second opinion from Claude">
       <div className="helper-head">
         <div>
-          <h3>{answer && current ? (answer.verdict === "approved" ? `${who} approves this change` : toFix.length ? `${who} found ${toFix.length === 1 ? "a problem" : `${toFix.length} problems`}` : `${who} has comments`) : waiting ? "Waiting for Claude" : "Get a second opinion"}</h3>
+          <h3>{answer && current ? (answer.verdict === "approved" ? `${who} approves this change` : toFix.length ? `${who} found ${toFix.length === 1 ? "a problem" : `${toFix.length} problems`}` : `${who} has comments`) : missed ? "Claude stopped waiting" : following ? "Claude is checking the new version" : waiting ? "Waiting for Claude" : "Get a second opinion"}</h3>
           <p>{answer && current ? answer.summary
+            : missed ? "It did not get the new version. Ask it again to have this checked."
+            : following ? "You don't need to press Send again. The answer appears here by itself."
             : waiting ? (opened ? "Claude Desktop is open with the message ready. Press Send there. The answer appears here by itself." : "Claude Desktop could not be opened. Open it yourself and send this message. The answer appears here by itself.")
             : answer ? "The work has changed since Claude looked at it."
             : connected === false ? "Claude Desktop can check this change for mistakes. Connect it once to use it."
             : "Claude Desktop checks this change for mistakes. It can only read it."}</p>
         </div>
-        {waiting ? <button type="button" className="btn btn-ghost" onClick={() => void call("review.share.revoke", { shareId: share.id, projectRoot }).then(load).catch((err: unknown) => setError(errorText(err)))}>Cancel</button>
+        {current && goesOn && session.waiting ? <button type="button" className="btn btn-ghost" onClick={stopWaiting}>Stop waiting</button>
+          : waiting && !missed ? <button type="button" className="btn btn-ghost" onClick={() => void call("review.share.revoke", { shareId: share.id, projectRoot }).then(load).catch((err: unknown) => setError(errorText(err)))}>Cancel</button>
           : connected === false ? <span className="helper-actions"><button type="button" className="btn" onClick={onSetUp}>Connect Claude</button><button type="button" className="btn btn-ghost" onClick={() => void check()}>Check again</button></span>
           : <button type="button" className="btn" disabled={sending || busy || !version || !diff.trim()} onClick={() => void ask()}>{sending ? "Opening Claude…" : answer ? "Ask again" : "Ask Claude"}</button>}
       </div>
-      {waiting && !opened && <CopyMessage text={CLAUDE_MESSAGE} />}
+      {waiting && !following && !opened && <CopyMessage text={CLAUDE_MESSAGE} />}
       {current && problems.length > 0 && <ProblemList problems={problems} />}
       {current && toFix.length > 0 && onFix && (
         <button type="button" className="btn btn-primary" disabled={busy} onClick={() => onFix(toFix.map((p) => `${p.file ? `${p.file}${p.line ? `:${p.line}` : ""}: ` : ""}${p.message}`).join("\n"))}>Ask {fixer} to fix {toFix.length === 1 ? "it" : "them"}</button>
       )}
+      {current && goesOn && session.waiting && <p className="hint" role="status">Claude is waiting for the next version and checks it by itself. You don't need to press Send again.</p>}
+      {current && session?.ended === "limit" && <p className="hint">Claude has checked {session.reviews} versions and stopped. Press Ask again to go on.</p>}
+      {current && session?.ended === "quiet" && <p className="hint">Claude stopped waiting because nothing changed for 10 minutes. Press Ask again to go on.</p>}
       {text.length > SHARE_LIMIT && !current && <p className="hint">This change is large, so Claude sees the first part. Style files are left out first.</p>}
       {error && <div className="notice notice-err" role="alert">{error}</div>}
     </section>

@@ -421,6 +421,18 @@ export interface StoredReviewShare {
   revokedAt: string | null;
 }
 
+/** One round of reviews that Claude does from a single message. */
+export interface StoredReviewSession {
+  id: string;
+  workflows: string[];
+  shareId: string;
+  pending: boolean;
+  delivered: boolean;
+  reviews: number;
+  waiting: boolean;
+  ended: "approved" | "limit" | "quiet" | "stopped" | "replaced" | null;
+}
+
 export interface StoredReviewFinding {
   id: string;
   shareId: string;

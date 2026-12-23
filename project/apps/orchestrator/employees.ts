@@ -119,6 +119,15 @@ export function taskLanguage(files: readonly string[]): string {
   return [...counts].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "other";
 }
 
+/** A model that is small enough to run on most computers, and too small to build a whole app well. */
+const SMALL_MODEL_B = 14;
+/** More than an unchecked connection costs, less than three good results earn. */
+const HANDICAP = 20;
+function isSmallLocal(e: Pick<EmployeeProfile, "cost" | "modelId">): boolean {
+  const size = Number(/(\d+(?:\.\d+)?)b\b/i.exec(e.modelId)?.[1] ?? NaN);
+  return e.cost === "local" && size <= SMALL_MODEL_B;
+}
+
 /** Results about the employee's work. A provider outage says nothing about ability. */
 const aboutAbility = (o: EmployeeOutcome) => o.passed || !isProviderFailure((o.failureKind ?? "verification") as FailureKind);
 
@@ -273,14 +282,17 @@ export class EmployeeRegistry {
         const load = this.working.get(e.id)?.size ?? 0;
         // The user's own pick wins. The planner's is a hint: it must not reorder a team the user has given this role.
         const suggestion = task.employeeId !== e.id ? 0 : options.byHand ? 1_000 : e.roles.includes(task.role) ? 0 : 15;
+        // Turning on a bigger model is the user's choice; without one, the small model still gets the work.
+        const small = task.role !== "reviewer" && isSmallLocal(e);
         const score =
-          rate * 100 - repairs * 5 - slow - load * 4 - (e.priority - 1) * 2 -
+          (small ? -HANDICAP : 0) + rate * 100 - repairs * 5 - slow - load * 4 - (e.priority - 1) * 2 -
           (e.state === "unverified" ? 10 : 0) + suggestion + (e.roles.includes(task.role) ? 40 : 0) - (options.avoid?.has(e.id) ? 12 : 0);
         const why = [
           basis.length > 0
             ? `passed ${wins} of ${basis.length} ${similar.length > 0 ? `similar (${task.role} or ${language})` : "earlier"} tasks`
             : "no recorded results yet, so its ability is unknown",
           e.state === "unverified" ? "connection not verified" : "available",
+          ...(small ? ["a small model, so a bigger one goes first"] : []),
           ...(suggestion ? [options.byHand ? "picked by you" : "recommended in the plan"] : []),
           ...(e.roles.includes(task.role) ? [`chosen for ${task.role} work in your team`] : []),
           ...(pinned.includes(e) ? [`pinned to ${task.role}`] : []),

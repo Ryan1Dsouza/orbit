@@ -58,6 +58,15 @@ export interface AcpRunResult {
   error: string | null;
 }
 
+/** Antigravity reports a used-up limit as a normal answer. Null when the answer is something else. */
+export function usageLimit(output: string): string | null {
+  const line = /^\s*⚠.*quota reached.*$/im.exec(output)?.[0];
+  if (!line) return null;
+  const hours = Number(/resets in (\d+)h/i.exec(line)?.[1] ?? NaN);
+  const when = Number.isNaN(hours) ? "" : hours >= 48 ? ` It resets in about ${Math.round(hours / 24)} days.` : hours >= 1 ? ` It resets in about ${hours} ${hours === 1 ? "hour" : "hours"}.` : " It resets in less than an hour.";
+  return `Antigravity has reached its usage limit.${when}`;
+}
+
 function buildSafeAcpEnv(): NodeJS.ProcessEnv {
   const allow = [
     "PATH",
@@ -436,6 +445,8 @@ export class AcpClientManager {
     });
 
     const finalize = async (status: AcpRunResult["status"], error: string | null): Promise<AcpRunResult> => {
+      const used = status === "completed" ? usageLimit(outputBuf) : null;
+      if (used) [status, error] = ["failed", used];
       clearTimeout(timer);
       this.active.delete(req.runId);
       rl.close();

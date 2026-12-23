@@ -344,6 +344,7 @@ export function createProjectServices(o: ProjectServicesOptions) {
     "project.resume": (p) => {
       const q = run.extend({ requirement: z.string().max(2_000).optional() }).parse(p);
       previews.closeLook(q.runId);
+      o.store.noteReviewRework(q.runId);
       return runner.resume(q.runId, q.requirement);
     },
     "project.answer": (p) => {

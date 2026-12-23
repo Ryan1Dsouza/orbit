@@ -105,6 +105,7 @@ describe("Stage 4A — Least-privilege MCP reviewer stdio round trip & safety", 
         "relay_get_shared_diff",
         "relay_list_pending_reviews",
         "relay_submit_review_findings",
+        "relay_wait_for_next_review",
       ]);
 
       // Disallowed IDE tools MUST fail with -32601!

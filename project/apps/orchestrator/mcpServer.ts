@@ -1,3 +1,4 @@
+import { waitForNextReview } from "./reviewWait.js";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -137,6 +138,19 @@ export const MCP_REVIEWER_TOOLS = [
       additionalProperties: false,
     },
   },
+  {
+    name: "relay_wait_for_next_review",
+    description:
+      "After submitting findings, wait for the user's next version of the same work. Takes up to three minutes and says what to do next. Read-only.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        shareId: { type: "string", minLength: 1, maxLength: 96, description: "The shareId you reviewed last." },
+      },
+      required: ["shareId"],
+      additionalProperties: false,
+    },
+  },
 ] as const;
 
 export const MCP_TOOLS = [
@@ -230,6 +244,8 @@ export interface McpServerOptions {
   dbPath?: string;
   store?: RelayStore;
   mode?: McpServerMode;
+  /** Shorter waits for tests. */
+  reviewWait?: { waitMs?: number; quietMs?: number; pollMs?: number };
 }
 
 export function createMcpHandler(options: McpServerOptions = {}) {
@@ -237,6 +253,8 @@ export function createMcpHandler(options: McpServerOptions = {}) {
   let storeInstance: RelayStore | null = options.store ?? null;
   let ownsStore = false;
   let connectedClientName = "unknown-mcp-client";
+  /** Waits in progress, so that a client can give one up. */
+  const waits = new Map<unknown, AbortController>();
 
   const getStore = (): RelayStore => {
     if (!storeInstance) {
@@ -270,6 +288,7 @@ export function createMcpHandler(options: McpServerOptions = {}) {
       });
     }
 
+    if (req.method === "notifications/cancelled") waits.get(req.params?.requestId)?.abort();
     if (req.method === "notifications/initialized" || req.method.startsWith("notifications/")) {
       return null;
     }
@@ -436,6 +455,7 @@ export function createMcpHandler(options: McpServerOptions = {}) {
                       clientVerification: "self_reported_unverified",
                       countedAsExecution: false,
                       notice: "Review recorded in Relay (never counts as test execution or merge approval).",
+                      next: getStore().reviewSessionOfShare(shareId)?.ended === null ? `Call relay_wait_for_next_review now with shareId "${shareId}".` : "You are finished.",
                     },
                     null,
                     2,
@@ -445,9 +465,22 @@ export function createMcpHandler(options: McpServerOptions = {}) {
             });
           }
 
+          if (name === "relay_wait_for_next_review") {
+            const shareId = typeof args.shareId === "string" ? args.shareId.trim() : "";
+            if (!shareId) return fail(-32602, "shareId is required.");
+            const wait = new AbortController();
+            waits.set(id, wait);
+            try {
+              const answer = await waitForNextReview(getStore(), shareId, { ...options.reviewWait, signal: wait.signal });
+              return answer && ok({ content: [{ type: "text", text: JSON.stringify(answer) }] });
+            } finally {
+              waits.delete(id);
+            }
+          }
+
           return fail(
             -32601,
-            `Tool "${name}" is disallowed in least-privilege reviewer mode. Allowed: relay_list_pending_reviews, relay_get_shared_diff, relay_submit_review_findings.`,
+            `Tool "${name}" is disallowed in least-privilege reviewer mode. Allowed: ${MCP_REVIEWER_TOOLS.map((t) => t.name).join(", ")}.`,
           );
         }
 

@@ -72,6 +72,7 @@ What a good plan says:
 - Choose the simplest approach that fully works. A page that only shows things or computes in the browser needs no server. Data that one person keeps needs only localStorage. Use a server when data is shared between people or devices, or the goal asks for one.
 - A short goal still deserves a complete result. Decide a sensible first version yourself and name its sections, features and example content in the task description, so that nobody has to guess. Say in "decisions" what you assumed.
 - Something people open in a browser always needs an .html page.
+- Never plan something that only pretends to work. Nothing here can send email, take payments or check a real login. For contact, plan visible contact details with a mailto: link, not a form that says a message was sent. When the page saves something only in the browser, it says so next to it; a page that saves nothing needs no such notice.
 
 Rules Relay enforces:
 - Every file has exactly one owner. Tasks that can run at the same time must own different files.

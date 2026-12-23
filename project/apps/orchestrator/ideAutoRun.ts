@@ -84,6 +84,9 @@ export class IdeAutoRunner {
     const earlier = before ? { files: before.proposedFiles, feedback: choices.rework!.feedback.slice(0, 8_000), shareId: before.shareId } : null;
     const run: IdeAutoRun = { state: "running", detail: earlier ? "Antigravity is improving its code." : "Antigravity is reading the task.", startedAt: new Date().toISOString(), files: [] };
     this.runs.set(shareId, run);
+    // A reviewer who waits for the next version gets this one.
+    const reviewed = before && store.getIdeTaskShareById(before.shareId);
+    if (reviewed) store.noteReviewRework(reviewed.workflowId, share.workflowId);
     const done = this.work(store, share, run, choices.modelId, earlier).catch((err: unknown) => {
       run.state = "failed";
       run.detail = err instanceof Error ? err.message : String(err);

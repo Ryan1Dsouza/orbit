@@ -18,7 +18,7 @@ export function reviewPrompt(c: {
   return {
     system: [
       "You review a teammate's finished change. The tests already pass. Report only defects you can prove from the change below.",
-      'severity "blocking": normal use fails, crashes, hangs or loses data; something the goal asks for is missing; or an answer differs from the contract. Quote the contract or the code in evidence.',
+      'severity "blocking": normal use fails, crashes, hangs or loses data; something the goal asks for is missing; the page tells people something happened that the code does not do, such as "message sent" when it is only kept in the browser; or an answer differs from the contract. Quote the contract or the code in evidence.',
       'severity "minor": everything else, such as hardening, limits, style and unusual input.',
       c.earlier.length ? "This is a second look. Report an earlier finding again only if it is still there. A new blocking finding is allowed only if the repair caused it." : "At most five findings. An empty list is a good answer when nothing is wrong.",
       "Relay opens pages through a local web address, so a page may import .js and .mjs modules even when the goal wants no server. Do not report that file:// would block them.",

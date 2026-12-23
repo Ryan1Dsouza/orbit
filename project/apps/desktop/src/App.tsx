@@ -542,7 +542,11 @@ export function App() {
     setSetUpTool(provider);
     setView("team");
   };
+  /** The work is applied or gone, so Claude has nothing more to wait for. */
+  const endClaudeWait = (workflowId: string) => void workerCall("review.share.revoke", { stopWaitingFor: workflowId }).catch(() => { });
+
   const removeIdeShare = (s: { id: string; projectRoot: string; workflowId: string }) => {
+    endClaudeWait(s.workflowId);
     // What it proposed goes with it. Files that were already applied stay in the project.
     setRunResult((r) => (r?.runId === s.workflowId ? null : r));
     setRepairResult(null);
@@ -713,6 +717,7 @@ export function App() {
     const from = openProposal && ideShares.find((x) => x.id === openProposal.shareId);
     if (from) removeIdeShare(from);
     else {
+      if (runResult) endClaudeWait(runResult.runId);
       setRunResult(null);
       setRepairResult(null);
     }
@@ -1204,6 +1209,9 @@ export function App() {
 
   const handleLaunchPty = useCallback(async () => {
     if (!inTauri || !activeProject) return;
+    // Only a local model can run in this terminal.
+    const local = [teamConfig.builder.primary, teamConfig.manager.primary, teamConfig.reviewer.primary].find((r) => r.provider === "ollama");
+    const localModel = { provider: "ollama", modelId: local?.modelId ?? "qwen3.5:4b" };
     const wtPath = activeWorktree?.worktreePath ?? activeProject.rootPath;
     const sid = `pty-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
     setError(null);
@@ -1216,8 +1224,7 @@ export function App() {
           worktreeId: activeWorktree?.id ?? null,
           worktreePath: wtPath,
           role: "builder",
-          provider: teamConfig.builder.primary.provider,
-          modelId: teamConfig.builder.primary.modelId,
+          ...localModel,
           cols: 100,
           rows: 26,
         },
@@ -1233,7 +1240,7 @@ export function App() {
         status: info.status,
         pid: info.pid,
         hasWriterLock: true,
-        decisionSummary: "Launched interactive ConPTY employee terminal.",
+        decisionSummary: "Opened a chat with the local model.",
       }).catch(() => {});
       if (mountedRef.current) {
         setPtySessions((prev) => [info, ...prev.filter((p) => p.sessionId !== info.sessionId)]);
@@ -1242,6 +1249,8 @@ export function App() {
     } catch (err) {
       if (mountedRef.current) setError(err instanceof Error ? err.message : String(err));
     }
+    setSettingsOpen(false);
+    setView("tasks");
   }, [inTauri, activeProject, activeWorktree, teamConfig]);
 
   const handlePtyTakeover = useCallback(
@@ -1521,6 +1530,7 @@ export function App() {
       setRepairResult(res);
       if (res.status !== "paused_approval_required" && res.status !== "rolled_back_error") {
         setSettledPatchId(runResult.patchPreview?.patchId ?? null);
+        endClaudeWait(runResult.runId);
       }
       if (res.status === "awaiting_patch_approval" && res.patchPreview && res.proposedEdits?.length) {
         setRunResult((prev) => ({
@@ -2317,7 +2327,7 @@ export function App() {
                     checked={initGitOnCreate}
                     onChange={(e) => setInitGitOnCreate(e.target.checked)}
                   />
-                  Initialize Git with empty baseline commit (enables isolated worktrees &amp; parallel runs; leaves unchecked for plain sequential folder mode)
+                  Use Git, so the team can work in safe copies (recommended)
                 </label>
               </div>
             )}
@@ -2336,8 +2346,8 @@ export function App() {
                     <span className="badge badge-warn">{gitInfo.dirtyFiles.length} dirty user file(s) preserved</span>
                   )}
                   {activeWorktree && (
-                    <span className="badge badge-ok" title={activeWorktree.worktreePath}>
-                      Worktree: {activeWorktree.branchName}
+                    <span className="badge badge-ok" title={`Your project stays as it is until you approve. The copy is in ${activeWorktree.worktreePath}`}>
+                      Working in a safe copy
                     </span>
                   )}
                 </div>
@@ -2400,24 +2410,16 @@ export function App() {
                       className="btn"
                       onClick={() => void handleInitGitForProject()}
                       disabled={gitInitBusy}
-                      title="Initialize Git with an empty baseline commit so isolated worktrees can run"
+                      title="Lets the team work in safe copies of your project"
                     >
                       {gitInitBusy ? "Initializing..." : "Initialize Git"}
                     </button>
                   )}
                   {gitInfo.isGitRepo && !gitInfo.isUnbornHead && !activeWorktree && (
-                    <button type="button" className="btn" onClick={() => void handleCreateWorktree()}>
-                      Isolate in worktree
+                    <button type="button" className="btn" onClick={() => void handleCreateWorktree()} title="Makes a copy of your project, from your last commit. Changes go into the copy until you approve them.">
+                      Work in a safe copy
                     </button>
                   )}
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => void handleLaunchPty()}
-                    title="Launch an interactive ConPTY employee terminal scoped to this worktree"
-                  >
-                    Launch terminal
-                  </button>
                 </div>
               </div>
             )}
@@ -2427,8 +2429,8 @@ export function App() {
                 {ptySessions.length > 0 && (
               <div className="section" style={{ marginBottom: 10 }}>
                 <div className="diff-head" style={{ marginBottom: 4 }}>
-                  <strong style={{ fontSize: 13 }}>Employee terminals ({ptySessions.filter((s) => s.isLive).length} live)</strong>
-                  <span className="hint">Independent ConPTY sessions · attach/detach across views</span>
+                  <strong style={{ fontSize: 13 }}>Chat with local model</strong>
+                  <span className="hint">It can talk about code, but it cannot change your files.</span>
                 </div>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   {ptySessions.map((s) => (
@@ -2815,7 +2817,7 @@ export function App() {
                             : `Apply/test status: ${repairResult.status}`}
                       </strong>{" "}
                       · {repairResult.summary}
-                      {activeWorktree && " (main branch untouched)"}
+                      {activeWorktree && " (your project is unchanged)"}
                     </div>
                     {activeWorktree && repairResult.status === "interrupted_recoverable" && (
                       <button
@@ -2829,7 +2831,7 @@ export function App() {
                     )}
                     {activeWorktree && repairResult.status === "passed" && repairResult.appliedFiles.length > 0 && (
                       <button type="button" className="btn btn-primary" onClick={() => void handleMergeWorktreeToMain()}>
-                        Approve merge to main
+                        Move into my project
                       </button>
                     )}
                   </div>
@@ -3471,6 +3473,12 @@ export function App() {
                 <textarea className="textarea textarea-mono" value={pastedReply} onChange={(e) => setPastedReply(e.target.value)} placeholder="Paste reply here to verify..." />
                 <button type="button" className="btn" onClick={() => void handleIngestPaste()} disabled={!inTauri || !pastedReply.trim()}>Check reply</button>
                 {pasteNotice && <p className="hint">{pasteNotice}</p>}
+              </details>
+
+              <details className="drawer-section">
+                <summary>Chat with local model<span>Ask the model on this computer a question. It cannot change your files</span></summary>
+                <button type="button" className="btn" onClick={() => void handleLaunchPty()} disabled={!inTauri || !activeProject}>Open chat</button>
+                {!activeProject && <p className="hint">Open a project first.</p>}
               </details>
 
               <details className="drawer-section">

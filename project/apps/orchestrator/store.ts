@@ -153,6 +153,28 @@ export interface StoredReviewShare {
   revokedAt: string | null;
 }
 
+/** One round of reviews that Claude does from a single message. */
+export interface StoredReviewSession {
+  id: string;
+  /** The work it covers. A rework is a new workflow of the same session. */
+  workflows: string[];
+  /** The newest version shared in it. */
+  shareId: string;
+  /** That version still has to be reviewed. */
+  pending: boolean;
+  /** Claude has received that version. */
+  delivered: boolean;
+  reviews: number;
+  /** Claude is waiting for the next version at this moment. */
+  waiting: boolean;
+  activeAt: string;
+  ended: "approved" | "limit" | "quiet" | "stopped" | "replaced" | null;
+}
+
+export const MAX_SESSION_REVIEWS = 5;
+/** Claude needs a moment between two waits. */
+const WAITING_FRESH_MS = 30_000;
+
 export interface StoredReviewFinding {
   id: string;
   shareId: string;
@@ -558,6 +580,19 @@ export class RelayStore {
         findings_json TEXT NOT NULL DEFAULT '[]',
         counted_as_execution INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS review_sessions (
+        id TEXT PRIMARY KEY,
+        project_key TEXT NOT NULL,
+        workflows TEXT NOT NULL,
+        shares TEXT NOT NULL,
+        share_id TEXT NOT NULL,
+        delivered_share_id TEXT,
+        reviews INTEGER NOT NULL DEFAULT 0,
+        waiting_at TEXT,
+        active_at TEXT NOT NULL,
+        ended TEXT
       );
 
       CREATE TABLE IF NOT EXISTS provider_cooldowns (
@@ -1997,6 +2032,80 @@ export class RelayStore {
     return changed;
   }
 
+  // ---- Review sessions. The worker and Claude's connection are separate programs, so every change is one statement. ----
+
+  private mapReviewSession(where: string, value: string): StoredReviewSession | null {
+    const r = this.db
+      .prepare(`SELECT s.*, r.status AS share_status FROM review_sessions s LEFT JOIN review_shares r ON r.id = s.share_id WHERE ${where} ORDER BY s.rowid DESC LIMIT 1`)
+      .get(value) as Record<string, unknown> | undefined;
+    if (!r) return null;
+    return {
+      id: String(r.id),
+      workflows: String(r.workflows).trim().split("\n"),
+      shareId: String(r.share_id),
+      pending: r.share_status === "pending",
+      delivered: r.delivered_share_id === r.share_id,
+      reviews: Number(r.reviews),
+      waiting: r.ended === null && r.waiting_at !== null && Date.now() - Date.parse(String(r.waiting_at)) < WAITING_FRESH_MS,
+      activeAt: String(r.active_at),
+      ended: r.ended === null ? null : (String(r.ended) as StoredReviewSession["ended"]),
+    };
+  }
+
+  reviewSessionOfShare(shareId: string): StoredReviewSession | null {
+    return this.mapReviewSession("instr(s.shares, char(10) || ? || char(10)) > 0", shareId);
+  }
+
+  reviewSessionOfWorkflow(workflowId: string): StoredReviewSession | null {
+    return this.mapReviewSession("instr(s.workflows, char(10) || ? || char(10)) > 0", workflowId);
+  }
+
+  /** Starts with the user's own click. Only one session is open at a time. */
+  startReviewSession(share: StoredReviewShare): void {
+    this.db.prepare(`UPDATE review_sessions SET ended = 'replaced' WHERE ended IS NULL`).run();
+    this.db
+      .prepare(`INSERT INTO review_sessions (id, project_key, workflows, shares, share_id, active_at) VALUES (?, ?, ?, ?, ?, ?)`)
+      .run(this.nextId("rsess"), share.projectKey, `\n${share.workflowId}\n`, `\n${share.id}\n`, share.id, this.nowIso());
+  }
+
+  /** Gives the open session its next version. */
+  continueReviewSession(sessionId: string, share: StoredReviewShare): boolean {
+    const res = this.db
+      .prepare(`UPDATE review_sessions SET shares = shares || ? || char(10), share_id = ?, active_at = ? WHERE id = ? AND ended IS NULL AND project_key = ?`)
+      .run(share.id, share.id, this.nowIso(), sessionId, share.projectKey);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  /** Work on the fix has begun. A rework that gets its own workflow stays in the same session. */
+  noteReviewRework(workflowId: string, nextWorkflowId = workflowId): void {
+    const s = this.reviewSessionOfWorkflow(workflowId);
+    if (!s || s.ended) return;
+    this.db
+      .prepare(`UPDATE review_sessions SET active_at = ?, workflows = CASE WHEN instr(workflows, char(10) || ? || char(10)) > 0 THEN workflows ELSE workflows || ? || char(10) END WHERE id = ?`)
+      .run(this.nowIso(), nextWorkflowId, nextWorkflowId, s.id);
+  }
+
+  noteReviewWaiting(sessionId: string, waiting: boolean): void {
+    this.db.prepare(`UPDATE review_sessions SET waiting_at = ? WHERE id = ?`).run(waiting ? this.nowIso() : null, sessionId);
+  }
+
+  noteReviewDelivered(sessionId: string, shareId: string): void {
+    this.db.prepare(`UPDATE review_sessions SET delivered_share_id = ? WHERE id = ?`).run(shareId, sessionId);
+  }
+
+  endReviewSession(sessionId: string, reason: NonNullable<StoredReviewSession["ended"]>): void {
+    this.db.prepare(`UPDATE review_sessions SET ended = ?, waiting_at = NULL WHERE id = ? AND ended IS NULL`).run(reason, sessionId);
+  }
+
+  /** Counts a submitted review and ends the session when no more should follow. */
+  private countSessionReview(shareId: string, verdict: string): void {
+    const s = this.reviewSessionOfShare(shareId);
+    if (!s || s.ended) return;
+    this.db.prepare(`UPDATE review_sessions SET reviews = reviews + 1, active_at = ? WHERE id = ?`).run(this.nowIso(), s.id);
+    if (verdict === "approved") this.endReviewSession(s.id, "approved");
+    else if (s.reviews + 1 >= MAX_SESSION_REVIEWS) this.endReviewSession(s.id, "limit");
+  }
+
   submitReviewFinding(input: {
     shareId: string;
     expectedRevisionHash: string;
@@ -2073,6 +2182,7 @@ export class RelayStore {
     this.db
       .prepare(`UPDATE review_shares SET status = 'reviewed', updated_at = ? WHERE id = ?`)
       .run(now, share.id);
+    this.countSessionReview(share.id, input.verdict);
 
     this.appendEvent({
       workflowId: share.workflowId,

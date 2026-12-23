@@ -1227,6 +1227,7 @@ export class ProjectRunner {
 ${serverTestHelper(entry)}` : ""}${entry && task.files.includes(entry) && !installed ? `
 - With plain node:http, a request body arrives in pieces and must be awaited, and one route needs both its path and its method checked. These general helpers are correct; use them as they are:
 ${HTTP_HELPERS}` : ""}
+- What the page tells people must be true. Say "sent", "paid" or "saved" only when the code really did it, and say so when something stays in this browser only.
 - Never write placeholders or leave parts out.${inPlace ? "" : ` Your whole reply must fit in about ${Math.floor(replyTokens(worker) / 13 / 50) * 50} lines, so write compact code without repetition.`}
 
 ${inPlace ? editRules : replyRules(task.files)}`;

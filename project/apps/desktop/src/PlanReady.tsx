@@ -2,7 +2,8 @@ import { useEffect, useRef } from "react";
 import type { ProjectPlan } from "./projectTypes";
 
 /** Shown at the top of a run as soon as its plan needs a decision. It scrolls into view once, when it appears. */
-export function PlanReady({ plan, edited, degraded, busy, modelName, chosen, onApprove, onDetails }: {
+export function PlanReady({ plan, edited, degraded, busy, modelName, chosen, services, onApprove, onDetails }: {
+  /** Online services that would receive the project to build it. */ services: readonly string[];
   /** Who would really do a task now, and why. Null when nobody can. */
   chosen: (taskId: string) => { employeeId: string | null; reason: string } | null;
   plan: ProjectPlan; edited: boolean; degraded: boolean; busy: boolean; modelName: (id: string | null | undefined) => string; onApprove: () => void; onDetails: () => void;
@@ -39,6 +40,7 @@ export function PlanReady({ plan, edited, degraded, busy, modelName, chosen, onA
           </li>
         ))}
       </ol>
+      {!edited && services.length > 0 && <p className="hint">To build this, Relay sends your goal and the project files it needs to {services.join(" and ")}.</p>}
       <div className="plan-ready-actions">
         <button type="button" className="btn btn-primary" disabled={busy} onClick={onApprove}>{edited ? "Approve edited plan" : "Approve plan and start"}</button>
         <button type="button" className="btn" onClick={onDetails}>Change the plan</button>

@@ -1259,6 +1259,11 @@ export function createWorkerHandler(options: WorkerHandlerOptions = {}) {
             ? p.revisionHash.trim()
             : hashRevision({ workflowId, diffText });
         const store = getStore();
+        // Claude only gets a version by itself when it is the next one of work the user asked it to review.
+        const session = p.continueSession === true ? store.reviewSessionOfWorkflow(workflowId) : null;
+        if (p.continueSession === true && (!session?.waiting || session.pending)) {
+          return successResponse(req.id, { ok: false, error: "Claude is no longer waiting." });
+        }
         if (!store.getWorkflow(workflowId)) {
           store.saveWorkflow({
             id: workflowId,
@@ -1282,6 +1287,11 @@ export function createWorkerHandler(options: WorkerHandlerOptions = {}) {
           contextSummary,
           sharedBy: "human",
         });
+        if (shared.ok && session && !store.continueReviewSession(session.id, shared.share)) {
+          store.revokeReviewShare(shared.share.id, projectRoot);
+          return successResponse(req.id, { ok: false, error: "Claude is no longer waiting." });
+        }
+        if (shared.ok && p.openClaude === true) store.startReviewSession(shared.share);
         const claudeOpened = shared.ok && p.openClaude === true && openClaudeReviewChat();
         return successResponse(req.id, { ...shared, claudeOpened });
       }
@@ -1290,6 +1300,7 @@ export function createWorkerHandler(options: WorkerHandlerOptions = {}) {
         const p = reqParamsAsRecord(req.params);
         const store = getStore();
         return successResponse(req.id, {
+          session: typeof p.workflowId === "string" ? store.reviewSessionOfWorkflow(p.workflowId.trim()) : null,
           shares: store.listReviewShares({
             projectRoot: typeof p.projectRoot === "string" && p.projectRoot.trim() ? p.projectRoot.trim() : undefined,
             workflowId: typeof p.workflowId === "string" && p.workflowId.trim() ? p.workflowId.trim() : undefined,
@@ -1299,12 +1310,19 @@ export function createWorkerHandler(options: WorkerHandlerOptions = {}) {
 
       case "review.share.revoke": {
         const p = reqParamsAsRecord(req.params);
+        // Only sends Claude home. What it already found stays.
+        if (typeof p.stopWaitingFor === "string") {
+          const session = getStore().reviewSessionOfWorkflow(p.stopWaitingFor.trim());
+          if (session) getStore().endReviewSession(session.id, "stopped");
+          return successResponse(req.id, { ok: true });
+        }
         if (typeof p.shareId !== "string" || typeof p.projectRoot !== "string") {
           return errorResponse(req.id, JSON_RPC_ERRORS.INVALID_PARAMS, "review.share.revoke requires shareId and projectRoot.");
         }
-        return successResponse(req.id, {
-          ok: getStore().revokeReviewShare(p.shareId.trim(), p.projectRoot.trim()),
-        });
+        const revoked = getStore().revokeReviewShare(p.shareId.trim(), p.projectRoot.trim());
+        const session = revoked ? getStore().reviewSessionOfShare(p.shareId.trim()) : null;
+        if (session) getStore().endReviewSession(session.id, "stopped");
+        return successResponse(req.id, { ok: revoked });
       }
 
       case "review.findings.list": {

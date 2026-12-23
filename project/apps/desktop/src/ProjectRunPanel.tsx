@@ -40,6 +40,10 @@ function modelOf(id: string | null | undefined): { name: string; place: string }
   return { name: id.slice(cut + 1), place: provider === "ollama" ? "on this computer" : provider === "custom-openai" ? "your endpoint" : provider };
 }
 
+const SERVICE: Record<string, string> = { gemini: "Google (Gemini)", antigravity: "Google (Antigravity)", groq: "Groq", opencode: "OpenCode", codex: "OpenAI (Codex)", "claude-code": "Anthropic (Claude Code)", "custom-openai": "the server you added in Settings" };
+/** Who receives the project when these employees build it. */
+const servicesOf = (ids: readonly (string | null)[]): string[] => [...new Set(ids.flatMap((id) => SERVICE[id?.slice(0, id.indexOf("/")) ?? ""] ?? []))];
+
 /** Turns the long list of who was passed over into the one thing the reader can act on. */
 function nobody(reason: string): string {
   const pinned = /is pinned to ([^\s]+)/.exec(reason)?.[1];
@@ -236,7 +240,7 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
         ))}
       </div>}
 
-      {proposing && plan && <PlanReady plan={plan} edited={draft !== null} degraded={run.planSource === "degraded"} busy={busy} modelName={(id) => modelOf(id)?.name ?? "Relay picks the model"} chosen={(id) => (run.tasks[id] ? { employeeId: run.tasks[id]!.employeeId, reason: nobody(run.tasks[id]!.selectionReason) } : null)} onApprove={approve} onDetails={() => board.current?.scrollIntoView({ block: "start" })} />}
+      {proposing && plan && <PlanReady plan={plan} edited={draft !== null} degraded={run.planSource === "degraded"} busy={busy} modelName={(id) => modelOf(id)?.name ?? "Relay picks the model"} chosen={(id) => (run.tasks[id] ? { employeeId: run.tasks[id]!.employeeId, reason: nobody(run.tasks[id]!.selectionReason) } : null)} services={servicesOf(Object.values(run.tasks).map((t) => t.employeeId))} onApprove={approve} onDetails={() => board.current?.scrollIntoView({ block: "start" })} />}
       {run.status === "awaiting_merge_approval" && <div className="notice notice-ok" role="status">{run.summary}</div>}
       {run.review && !isWorking(run.status) && (
         <TeamReview review={run.review} name={modelOf(run.review.employeeId)?.name ?? run.review.employeeId} builtPart={builders.includes(run.review.employeeId)}
@@ -251,6 +255,7 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
         <button type="button" className={stillOpen.length ? "btn" : "btn btn-primary"} disabled={busy} onClick={() => void act(async () => {
           const res = await call<{ status: string; message: string }>("project.merge", { runId, humanApproved: true, acceptFindings: stillOpen.length > 0 });
           if (res.status !== "applied" && res.status !== "already_merged") throw new Error(res.message);
+          void call("review.share.revoke", { stopWaitingFor: runId }).catch(() => { });
           onMerged();
         })}>{stillOpen.length ? "Merge anyway" : "Approve and merge into my project"}</button>
       )}

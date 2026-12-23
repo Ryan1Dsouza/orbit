@@ -177,6 +177,17 @@ describe("employee selection", () => {
     expect(pick.ranked.find((r) => r.id === idOf("groq"))!.why).toMatch(/ability is unknown/);
   });
 
+  it("gives building to a bigger model the user turned on, and reviews to anyone", async () => {
+    const { reg, idOf } = registry();
+    const pick = await reg.select(backend);
+    expect(pick.employee!.provider).not.toBe("ollama");
+    expect(pick.ranked.find((r) => r.id === idOf("ollama"))!.why).toMatch(/a small model/);
+    const review = await reg.select({ role: "reviewer", files: [], employeeId: null }, { avoid: new Set([idOf("groq"), idOf("gemini")]) });
+    expect(review.employee!.provider).toBe("ollama");
+    for (const id of [idOf("groq"), idOf("gemini")]) reg.save({ ...reg.profiles().find((p) => p.id === id)!, enabled: false });
+    expect((await reg.select(backend)).employee!.provider).toBe("ollama");
+  });
+
   it("keeps the user's order for a role over the planner's hint, but not over the user's own pick", async () => {
     const { reg, idOf } = registry();
     const [first, second] = [idOf("groq"), idOf("gemini")];
