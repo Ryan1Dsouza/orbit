@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { ProviderList } from "./ProviderList";
-import { errorText, isStuck, modelTitle, stuckReason, type BrainSettings, type BrainStatus, type Employee, type KeyStatus, type ProviderFound, type TeamSettings, type WorkerCall } from "./projectTypes";
+import { errorText, isStuck, modelTitle, standInsFor, stuckReason, type BrainSettings, type BrainStatus, type Employee, type KeyStatus, type ProviderFound, type TeamSettings, type WorkerCall } from "./projectTypes";
 
 const WHERE = { local: "Runs on this computer", free_tier: "Online, free within limits", paid: "Uses your paid plan" };
 const NAMES: Record<string, string> = { ollama: "On this computer", gemini: "Gemini", groq: "Groq", opencode: "OpenCode", antigravity: "Antigravity", "claude-code": "Claude Code", codex: "Codex", "custom-openai": "Your server" };
@@ -19,7 +19,7 @@ let lastLook: { at: number; providers: ProviderFound[] } | null = null;
 const LOOK_AGAIN_MS = 10 * 60_000;
 
 type Tested = { state: "testing" | "ok" | "bad"; text: string };
-interface Status { tone: "ok" | "bad" | "off"; text: string; canLetGo?: boolean }
+interface Status { tone: "ok" | "bad" | "off"; text: string; canLetGo?: boolean; /** Who takes over when the chosen model cannot work. */ backup?: string }
 
 /** Who plans, builds and reviews, and where their models come from. */
 export function EmployeesPanel({ call, inTauri, onAddEndpoint, setUp = null, children }: {
@@ -126,7 +126,7 @@ export function EmployeesPanel({ call, inTauri, onAddEndpoint, setUp = null, chi
   const reviewer = pinnedTo(["reviewer"]);
   const mixed = !builder && buildRoles(settings).some((r) => pinnedTo([r]));
 
-  const statusOf = (e: Employee | undefined): Status => {
+  const statusOf = (e: Employee | undefined, roles: string[]): Status => {
     if (!e) {
       const able = on.filter((m) => !isStuck(m) && !gone(m));
       if (on.length === 0) return { tone: "bad", text: "No model is on. Choose one here." };
@@ -134,12 +134,15 @@ export function EmployeesPanel({ call, inTauri, onAddEndpoint, setUp = null, chi
       return { tone: "ok", text: able.length === 1 ? `${modelTitle(able[0]!.modelId)}, the only one ${on.length > 1 ? "that can work now" : "that is on"}` : `The best of ${able.length} models that can work now` };
     }
     if (gone(e)) return { tone: "bad", text: `${NAMES[e.provider] ?? e.provider} no longer offers this model.`, canLetGo: true };
+    const backups = settings.backup ? standInsFor(e, on.filter((m) => !gone(m)), roles) : [];
+    const backup = backups.length ? `Until then ${backups.length === 1 ? modelTitle(backups[0]!.modelId) : "another model"} takes over.` : undefined;
+    if (isStuck(e) && backup) return { tone: "ok", text: `${stuckReason(e)} ${backup}`, backup };
     if (isStuck(e) || e.state === "needs_paid_approval") return { tone: "bad", text: `This step would stop. ${stuckReason(e)}`, canLetGo: true };
-    return { tone: "ok", text: WHERE[e.cost] };
+    return { tone: "ok", text: WHERE[e.cost], backup };
   };
   /** One specialist whose model cannot work stops the project just like a missing builder. */
   const mixedStatus = (): Status => {
-    const stuck = settings.roles.filter((r) => { const m = r.id === "reviewer" ? undefined : pinnedTo([r.id]); return m && statusOf(m).tone === "bad"; });
+    const stuck = settings.roles.filter((r) => { const m = r.id === "reviewer" ? undefined : pinnedTo([r.id]); return m && statusOf(m, [r.id]).tone === "bad"; });
     if (stuck.length) return { tone: "bad", text: `${stuck.map((r) => r.label).join(", ")} would stop: ${stuckReason(pinnedTo([stuck[0]!.id])!)}`, canLetGo: true };
     return { tone: "ok", text: `${special} of ${buildRoles(settings).length} specialists have their own model` };
   };
@@ -195,14 +198,14 @@ export function EmployeesPanel({ call, inTauri, onAddEndpoint, setUp = null, chi
   };
   const leg = (id: string, name: string, does: string, status: Status, select: ReactNode, letGo?: () => void) => {
     const t = tested[id];
-    const tone = t?.state === "testing" ? "testing" : t?.state === "bad" ? "bad" : status.tone;
+    const tone = t?.state === "testing" ? "testing" : t?.state === "bad" && !status.backup ? "bad" : status.tone;
     return (
       <li className={`is-${tone}`}>
         <label htmlFor={`leg-${id}`}>{name}</label>
         <p>{does}</p>
         {select}
         <div className="lineup-status" role="status">
-          <span>{t?.state === "testing" ? "Asking…" : t?.text || status.text}</span>
+          <span>{t?.state === "testing" ? "Asking…" : t?.text ? `${t.text}${t.state === "bad" && status.backup ? ` ${status.backup}` : ""}` : status.text}</span>
           {status.canLetGo && letGo && <button type="button" className="link-btn" disabled={busy} onClick={letGo}>Let Relay choose</button>}
         </div>
       </li>
@@ -223,11 +226,11 @@ export function EmployeesPanel({ call, inTauri, onAddEndpoint, setUp = null, chi
             {options(choices.filter((e) => e.provider !== "custom-openai" && e.provider !== "codex" && e.provider !== "claude-code"), planner?.provider === "custom-openai" ? undefined : planner)}
             <option value={ADD_ENDPOINT}>{own ? "Change your server…" : "Add your own server…"}</option>
           </select>)}
-        {leg("builds", "Builds", "Writes the code and its tests", mixed ? mixedStatus() : statusOf(builder),
+        {leg("builds", "Builds", "Writes the code and its tests", mixed ? mixedStatus() : statusOf(builder, buildRoles(settings)),
           <select id="leg-builds" className="select" disabled={busy} value={builder?.id ?? ""} onChange={(ev) => void assign(buildRoles(settings), ev.target.value)}>
             <option value="">{mixed ? "Different per specialist" : "Relay chooses"}</option>{options(builders, builder)}
           </select>, () => void assign(buildRoles(settings), ""))}
-        {leg("reviews", "Reviews", "Reads the result, never edits it", statusOf(reviewer),
+        {leg("reviews", "Reviews", "Reads the result, never edits it", statusOf(reviewer, ["reviewer"]),
           <select id="leg-reviews" className="select" disabled={busy} value={reviewer?.id ?? ""} onChange={(ev) => void assign(["reviewer"], ev.target.value)}>
             <option value="">Relay chooses</option>{options(builders, reviewer)}
           </select>, () => void assign(["reviewer"], ""))}
@@ -276,6 +279,7 @@ export function EmployeesPanel({ call, inTauri, onAddEndpoint, setUp = null, chi
         <div className="team-options">
           <label>Steps built at the same time<select className="select" disabled={busy} value={settings.maxWorkers} onChange={(e) => void saveSettings({ maxWorkers: Number(e.target.value) })}>{[1, 2, 3, 4].map((n) => <option key={n}>{n}</option>)}</select></label>
           <label>Other models to try when one fails<select className="select" disabled={busy} value={settings.maxReplacements} onChange={(e) => void saveSettings({ maxReplacements: Number(e.target.value) })}>{[0, 1, 2, 3, 4].map((n) => <option key={n}>{n}</option>)}</select></label>
+          <label>Let another model take over when yours cannot work<small>For example at its usage limit. It never costs more than your choice, and a local model is only replaced by a local one</small><input type="checkbox" role="switch" disabled={busy} checked={settings.backup} onChange={(e) => void saveSettings({ backup: e.target.checked })} /></label>
           <label>Allow models that use a paid plan<input type="checkbox" role="switch" disabled={busy} checked={settings.allowPaid} onChange={(e) => void saveSettings({ allowPaid: e.target.checked })} /></label>
         </div>
         {children}

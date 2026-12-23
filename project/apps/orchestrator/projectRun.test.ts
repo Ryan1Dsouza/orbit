@@ -254,23 +254,29 @@ describe("project run", { timeout: 90_000 }, () => {
     expect(groq.record).toMatchObject({ passed: 0, failed: 1 });
   });
 
-  it("does not replace a pinned employee or anyone for a broken computer", async () => {
-    const run = async (error: string, pin: boolean) => {
+  it("replaces a chosen model only when it cannot work, and nobody for a broken computer", async () => {
+    const run = async (o: { fail: string | null; chosen?: string; backup?: boolean }) => {
+      const chosen = o.chosen ?? "groq";
       const t = team({
         plan: onePlan, providers: ["ollama", "groq"],
-        setup: (r) => r.save({ ...r.profiles().find((p) => p.provider === "groq")!, priority: 1, pinnedRoles: pin ? ["general"] : [] }),
-        worker: () => { throw new Error(error); },
+        setup: (r) => { r.save({ ...r.profiles().find((p) => p.provider === chosen)!, priority: 1, pinnedRoles: ["general"] }); r.saveSettings({ backup: o.backup ?? true }); },
+        worker: (r) => {
+          if (r.route.provider !== chosen) return `${SUM}\n${SUM_TEST}`;
+          if (o.fail) throw new Error(o.fail);
+          return `${SUM.replace("a + b", "a * b")}\n${SUM_TEST}`;
+        },
       });
       const done = await t.built(repo());
-      return { done, used: new Set(t.requests.map((r) => r.request.route.provider)) };
+      return { status: done.status, sum: done.tasks.sum!, used: [...new Set(t.requests.map((r) => r.request.route.provider))] };
     };
-    const pinned = await run("HTTP 429", true);
-    expect(pinned.done.status).toBe("needs_attention");
-    expect(pinned.done.tasks.sum!.error).toMatch(/pinned/);
-    expect([...pinned.used]).toEqual(["groq"]);
-    const broken = await run("ENOSPC: no space left on device", false);
-    expect(broken.done.tasks.sum!.error).toMatch(/another employee would not help/);
-    expect([...broken.used]).toEqual(["groq"]);
+    const limited = await run({ fail: "HTTP 429" });
+    expect(limited).toMatchObject({ status: "awaiting_merge_approval", used: ["groq", "ollama"], sum: { standIn: expect.stringMatching(/usage limit.*stands in/) } });
+    expect(await run({ fail: "HTTP 429", backup: false })).toMatchObject({ status: "needs_attention", used: ["groq"], sum: { error: expect.stringMatching(/pinned/) } });
+    // Its work was bad, which is the user's to judge.
+    expect(await run({ fail: null })).toMatchObject({ status: "needs_attention", used: ["groq"] });
+    // Work meant for this computer is not sent online, also not through the debugger role.
+    expect(await run({ fail: "ECONNREFUSED", chosen: "ollama" })).toMatchObject({ status: "needs_attention", used: ["ollama"] });
+    expect(await run({ fail: "ENOSPC: no space left on device" })).toMatchObject({ used: ["groq"], sum: { error: expect.stringMatching(/another employee would not help/) } });
   });
 
   it("E: a changed contract reopens finished work that used the old version", async () => {

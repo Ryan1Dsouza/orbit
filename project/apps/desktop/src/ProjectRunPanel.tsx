@@ -240,7 +240,7 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
         ))}
       </div>}
 
-      {proposing && plan && <PlanReady plan={plan} edited={draft !== null} degraded={run.planSource === "degraded"} busy={busy} modelName={(id) => modelOf(id)?.name ?? "Relay picks the model"} chosen={(id) => (run.tasks[id] ? { employeeId: run.tasks[id]!.employeeId, reason: nobody(run.tasks[id]!.selectionReason) } : null)} services={servicesOf(Object.values(run.tasks).map((t) => t.employeeId))} onApprove={approve} onDetails={() => board.current?.scrollIntoView({ block: "start" })} />}
+      {proposing && plan && <PlanReady plan={plan} edited={draft !== null} degraded={run.planSource === "degraded"} busy={busy} modelName={(id) => modelOf(id)?.name ?? "Relay picks the model"} chosen={(id) => (run.tasks[id] ? { employeeId: run.tasks[id]!.employeeId, reason: nobody(run.tasks[id]!.selectionReason), standIn: run.tasks[id]!.standIn ?? null } : null)} services={servicesOf(Object.values(run.tasks).map((t) => t.employeeId))} onApprove={approve} onDetails={() => board.current?.scrollIntoView({ block: "start" })} />}
       {run.status === "awaiting_merge_approval" && <div className="notice notice-ok" role="status">{run.summary}</div>}
       {run.review && !isWorking(run.status) && (
         <TeamReview review={run.review} name={modelOf(run.review.employeeId)?.name ?? run.review.employeeId} builtPart={builders.includes(run.review.employeeId)}
@@ -303,6 +303,7 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
                       <span className="lane-model">{model ? `${model.name}, ${model.place}` : "Relay picks the model"}</span>
                       <span className="lane-note">{t.dependsOn.length > 0 && st?.status !== "done" ? `Starts after ${t.dependsOn.map((d) => plan.tasks.find((x) => x.id === d)?.title ?? d).join(" and ")}` : t.files.join(", ")}</span>
                     </button>
+                    {!proposing && st?.standIn && <p className="hint">{st.standIn}</p>}
                     {st?.error && <div className="notice notice-err">{st.error}</div>}
                     {shownTask?.id === t.id && (
                   <details>

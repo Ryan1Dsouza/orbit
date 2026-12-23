@@ -34,6 +34,8 @@ export interface TaskState {
   status: "pending" | "running" | "waiting_answer" | "done" | "failed";
   employeeId: string | null;
   selectionReason: string;
+  /** Why another model does this in place of the chosen one. */
+  standIn?: string | null;
   changedFiles: string[];
   attempts: { employeeId: string; startedAt: string; endedAt: string; outcome: string; kind: string | null; detail: string }[];
   replacements: number;
@@ -139,6 +141,7 @@ export interface TeamSettings {
   allowPaid: boolean;
   maxWorkers: number;
   maxReplacements: number;
+  backup: boolean;
   roles: { id: string; label: string; brief: string }[];
 }
 
@@ -175,6 +178,10 @@ export const errorText = (err: unknown) => (err instanceof Error ? err.message :
 const STUCK = ["unavailable", "rate_limited", "cooling_down"];
 /** Turned on, but it cannot take work at the moment. */
 export const isStuck = (e: Employee) => e.enabled && STUCK.includes(e.state);
+const RANK = { local: 0, free_tier: 1, paid: 2 };
+/** Models that take over when this one cannot work. The engine applies the same rule: never a dearer one, and never an online one for a local one. */
+export const standInsFor = (e: Employee, on: Employee[], roles: string[]) =>
+  on.filter((m) => m.id !== e.id && !isStuck(m) && RANK[m.cost] <= RANK[e.cost] && (m.roles.length === 0 || roles.every((r) => m.roles.includes(r))));
 /** Why it cannot work, without the provider's own error codes and adverts. */
 export function stuckReason(e: Employee): string {
   const next = /Next try in [^.]+\./.exec(e.detail)?.[0] ?? "";

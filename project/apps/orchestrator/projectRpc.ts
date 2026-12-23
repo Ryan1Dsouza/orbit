@@ -405,7 +405,7 @@ export function createProjectServices(o: ProjectServicesOptions) {
     "employees.settings": (p) =>
       registry.saveSettings(
         z.strictObject({
-          allowPaid: z.boolean().optional(), maxWorkers: z.number().optional(), maxReplacements: z.number().optional(),
+          allowPaid: z.boolean().optional(), maxWorkers: z.number().optional(), maxReplacements: z.number().optional(), backup: z.boolean().optional(),
           roles: z.array(z.strictObject({ id: z.string().regex(/^[a-z][a-z0-9-]{1,27}$/), label: str.max(60), brief: str.max(200) })).min(1).max(20)
             .refine((r) => r.some((x) => x.id === "general"), "The General Developer role is required.").optional(),
         }).parse(p),

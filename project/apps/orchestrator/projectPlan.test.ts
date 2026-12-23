@@ -207,6 +207,33 @@ describe("employee selection", () => {
     expect((await reg.select(backend, { exclude: new Set([idOf("groq")]) })).employee).toBeNull();
   });
 
+  it("lets another model stand in while the chosen one is at its limit, without spending more or going online", async () => {
+    let now = Date.now();
+    const { reg, idOf } = registry([], () => now);
+    const change = (provider: string, patch: object) => reg.save({ ...reg.profiles().find((p) => p.provider === provider)!, ...patch });
+    const limit = (provider: string) => reg.finish({ employeeId: idOf(provider), runId: "r", taskId: "t", role: "backend", language: "javascript", passed: false, failureKind: "quota", repairs: 0, latencyMs: 1, source: "project" });
+    reg.saveSettings({ allowPaid: true });
+    for (const p of ["codex", "gemini", "ollama"]) change(p, { enabled: true, priority: p === "codex" ? 1 : 9 });
+    change("groq", { enabled: true, pinnedRoles: ["backend"] });
+    expect(await reg.select(backend)).toMatchObject({ employee: { provider: "groq" }, standIn: null });
+
+    limit("groq");
+    const pick = await reg.select(backend);
+    expect(["gemini", "ollama"]).toContain(pick.employee!.provider);
+    expect(pick.standIn).toMatch(/usage limit.*stands in/);
+    expect(pick.ranked.find((r) => r.id === idOf("codex"))!.why).toMatch(/paid plan/);
+    reg.saveSettings({ backup: false });
+    expect((await reg.select(backend)).employee).toBeNull();
+    reg.saveSettings({ backup: true });
+    now += 60 * 60_000;
+    expect((await reg.select(backend)).employee!.provider).toBe("groq");
+
+    change("groq", { pinnedRoles: [] });
+    change("ollama", { pinnedRoles: ["backend"] });
+    limit("ollama");
+    expect(await reg.select(backend)).toMatchObject({ employee: null, standIn: null });
+  });
+
   it("does not use a paid employee until paid use is allowed", async () => {
     const { reg } = registry();
     const codex = reg.profiles().find((p) => p.provider === "codex")!;

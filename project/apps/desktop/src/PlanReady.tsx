@@ -5,7 +5,7 @@ import type { ProjectPlan } from "./projectTypes";
 export function PlanReady({ plan, edited, degraded, busy, modelName, chosen, services, onApprove, onDetails }: {
   /** Online services that would receive the project to build it. */ services: readonly string[];
   /** Who would really do a task now, and why. Null when nobody can. */
-  chosen: (taskId: string) => { employeeId: string | null; reason: string } | null;
+  chosen: (taskId: string) => { employeeId: string | null; reason: string; standIn: string | null } | null;
   plan: ProjectPlan; edited: boolean; degraded: boolean; busy: boolean; modelName: (id: string | null | undefined) => string; onApprove: () => void; onDetails: () => void;
 }) {
   const card = useRef<HTMLDivElement>(null);
@@ -32,6 +32,7 @@ export function PlanReady({ plan, edited, degraded, busy, modelName, chosen, ser
             <p>{t.description}</p>
             {t.acceptance.length > 0 && <ul>{t.acceptance.map((a) => <li key={a}>{a}</li>)}</ul>}
             {!edited && chosen(t.id)?.employeeId === null && <div className="notice notice-warn">Nobody on your team can do this step right now. {chosen(t.id)!.reason} Choose another model for it with "Change the plan", or change who builds on the Team page.</div>}
+            {!edited && chosen(t.id)?.standIn && <p className="hint">{chosen(t.id)!.standIn}</p>}
             <small>
               <span>Built by: {!edited && chosen(t.id) ? (chosen(t.id)!.employeeId ? modelName(chosen(t.id)!.employeeId) : "nobody yet") : modelName(t.employeeId)}</span>
               <span>Files: {t.files.join(", ") || "not listed"}</span>

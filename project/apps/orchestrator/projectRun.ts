@@ -4,7 +4,7 @@ import path from "node:path";
 import { z } from "zod";
 import { Brain, parseJsonReply, type BrainAsk, type BrainAttempt, type BrainReply, type ModelCall, type ModelRoute } from "./brain.js";
 import { taskLanguage, type EmployeeRegistry, type EmployeeProfile, type EmployeeView } from "./employees.js";
-import { classifyFailure, CutOffError, plainReason, type FailureKind } from "./failures.js";
+import { classifyFailure, CutOffError, isProviderFailure, plainReason, type FailureKind } from "./failures.js";
 import { checkLaunch, type LaunchCheck } from "./launchCheck.js";
 import { approveMergeCandidate } from "./parallelRunner.js";
 import { retrieveRelevantProjectMemory } from "./projectMemory.js";
@@ -90,6 +90,8 @@ export interface TaskState {
   status: TaskStatus;
   employeeId: string | null;
   selectionReason: string;
+  /** Set while another model does this in place of the one the user chose. */
+  standIn?: string | null;
   worktree: ManagedWorktree | null;
   changedFiles: string[];
   /** Contract versions this task's accepted work was built against. */
@@ -766,6 +768,7 @@ export class ProjectRunner {
       const pick = await this.o.registry.select(t);
       s.tasks[t.id]!.employeeId = pick.employee?.id ?? null;
       s.tasks[t.id]!.selectionReason = pick.reason;
+      s.tasks[t.id]!.standIn = pick.standIn;
     }
     for (const c of s.plan!.contracts) this.say(s, "CONTRACT_PROPOSED", "brain", "user", null, describeContract(c), { contractId: c.id, version: 1 });
     s.status = "awaiting_plan_approval";
@@ -940,9 +943,11 @@ export class ProjectRunner {
         return this.giveUp(s, task, `No acceptable result after ${LIMITS.attemptsPerTask} attempts. ${st.feedback.at(-1) ?? ""}`);
       }
       if (!employee) {
-        let pick = await this.o.registry.select(task, { exclude: failedHere, byHand: s.handPicked?.includes(task.id) });
-        // When everyone with this role has failed, whoever fixes code for the team takes over.
-        if (!pick.employee && failedHere.size > 0) pick = await this.o.registry.select({ ...task, role: "debugger" }, { exclude: failedHere });
+        const down = new Set(st.attempts.filter((a) => failedHere.has(a.employeeId) && a.kind && isProviderFailure(a.kind)).map((a) => a.employeeId));
+        let pick = await this.o.registry.select(task, { exclude: failedHere, down, byHand: s.handPicked?.includes(task.id) });
+        // When everyone with this role has failed, whoever fixes code for the team takes over, unless the user chose one model for it.
+        const chosen = this.o.registry.profiles().some((p) => p.enabled && p.pinnedRoles.includes(task.role));
+        if (!pick.employee && failedHere.size > 0 && !chosen) pick = await this.o.registry.select({ ...task, role: "debugger" }, { exclude: failedHere });
         if (!pick.employee && failedBefore > 0 && failedHere.size === failedBefore) {
           failedHere = new Set();
           pick = await this.o.registry.select(task, { byHand: s.handPicked?.includes(task.id) });
@@ -955,6 +960,7 @@ export class ProjectRunner {
         employee = pick.employee;
         st.employeeId = employee.id;
         st.selectionReason = pick.reason;
+        st.standIn = pick.standIn;
         triesLeft = LIMITS.tryPerEmployee;
         repairs = 0;
         sessionId = id("sess");
@@ -1140,7 +1146,9 @@ export class ProjectRunner {
     const st = s.tasks[task.id]!;
     const why = st.attempts.at(-1)?.detail ?? "";
     failedHere.add(worker.id);
-    if (worker.pinnedRoles.includes(task.role)) {
+    const kind = st.attempts.at(-1)?.kind;
+    // Bad work by the model the user chose is theirs to judge. A model that cannot work at all gets a stand-in.
+    if (worker.pinnedRoles.includes(task.role) && !(this.o.registry.settings().backup && kind && isProviderFailure(kind))) {
       this.giveUp(s, task, `${worker.id} is pinned to ${task.role} work, so Relay did not replace it. ${why}`);
       return false;
     }
@@ -1505,19 +1513,20 @@ ${inPlace ? editRules : replyRules(task.files)}`;
   private async reviewCombined(s: ProjectRunState, signal: AbortSignal): Promise<void> {
     const builders = new Set(Object.values(s.tasks).flatMap((t) => (t.employeeId ? [t.employeeId] : [])));
     const failed = new Set<string>();
+    const down = new Set<string>();
     // A reviewer that has reached its limit is replaced once.
     while (failed.size < 2 && !signal.aborted) {
-      const pick = await this.o.registry.select({ role: "reviewer", files: [], employeeId: null }, { avoid: builders, exclude: failed });
+      const pick = await this.o.registry.select({ role: "reviewer", files: [], employeeId: null }, { avoid: builders, exclude: failed, down });
       if (!pick.employee) {
         this.say(s, "REVIEW_SKIPPED", "relay", "user", null, `Nobody was available to review. ${pick.reason}`);
         return;
       }
-      if (await this.reviewBy(s, pick.employee, signal)) return;
+      if (await this.reviewBy(s, pick.employee, signal, down)) return;
       failed.add(pick.employee.id);
     }
   }
 
-  private async reviewBy(s: ProjectRunState, reviewer: EmployeeProfile, signal: AbortSignal): Promise<boolean> {
+  private async reviewBy(s: ProjectRunState, reviewer: EmployeeProfile, signal: AbortSignal, down: Set<string>): Promise<boolean> {
     const diff = getWorktreeDiff({ ...s.integration!, baseHeadSha: s.baseHeadSha! }).diffText;
     this.say(s, "REVIEW_REQUESTED", "brain", reviewer.id, null, "Review the combined change.");
     const live = this.feed.open(s.runId, { key: "review", role: "reviewer", title: "Reviewing the change", employeeId: reviewer.id });
@@ -1539,6 +1548,7 @@ ${inPlace ? editRules : replyRules(task.files)}`;
       this.say(s, "REVIEW_COMPLETED", reviewer.id, "user", null, s.review.text, { verdict: s.review.verdict });
       return true;
     } catch (err) {
+      if (isProviderFailure(classifyFailure(message(err)))) down.add(reviewer.id);
       if (!signal.aborted) this.say(s, "REVIEW_SKIPPED", "relay", "user", null, `The review by ${reviewer.label} failed: ${message(err)}`);
       return false;
     } finally {

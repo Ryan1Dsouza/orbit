@@ -21,7 +21,7 @@ export const EmployeeProfileSchema = z.strictObject({
   enabled: z.boolean(),
   /** Roles this employee may take. Empty means any. */
   roles: z.array(z.string().max(40)).max(20),
-  /** Roles only this employee may take while it is enabled. */
+  /** Roles this employee takes alone while it can work. See TeamSettings.backup for when it cannot. */
   pinnedRoles: z.array(z.string().max(40)).max(20),
   /** 1 is tried first when evidence is equal. */
   priority: z.number().int().min(1).max(99),
@@ -37,11 +37,15 @@ export interface TeamSettings {
   allowPaid: boolean;
   maxWorkers: number;
   maxReplacements: number;
+  /** Another employee stands in when the chosen one cannot work, for example at its usage limit. */
+  backup: boolean;
   roles: RoleDefinition[];
 }
 
-const DEFAULT_SETTINGS: TeamSettings = { allowPaid: false, maxWorkers: 2, maxReplacements: 2, roles: [...DEFAULT_ROLES] };
+const DEFAULT_SETTINGS: TeamSettings = { allowPaid: false, maxWorkers: 2, maxReplacements: 2, backup: true, roles: [...DEFAULT_ROLES] };
 export const MAX_WORKERS = 4;
+/** A stand-in never costs more than the choice it replaces, and work meant for a local model stays on this computer. */
+const COST_RANK = { local: 0, free_tier: 1, paid: 2 } as const;
 
 /** What the provider reports right now. `reachable` null means nothing has checked. */
 export interface ProviderHealth {
@@ -76,6 +80,8 @@ export interface EmployeeView extends EmployeeProfile {
 export interface Selection {
   employee: EmployeeView | null;
   reason: string;
+  /** Why this is not the model the user chose. Null when it is, or when nobody was chosen. */
+  standIn: string | null;
   ranked: { id: string; score: number; why: string }[];
 }
 
@@ -255,18 +261,24 @@ export class EmployeeRegistry {
   /** Deterministic choice for one task, with the reasons a person can check. */
   async select(
     task: Pick<PlanTask, "role" | "files" | "employeeId">,
-    options: { exclude?: ReadonlySet<string>; avoid?: ReadonlySet<string>; /** The user chose task.employeeId by hand. */ byHand?: boolean } = {},
+    options: { exclude?: ReadonlySet<string>; avoid?: ReadonlySet<string>; /** Failed because their provider could not do the work, not because the work was bad. */ down?: ReadonlySet<string>; /** The user chose task.employeeId by hand. */ byHand?: boolean } = {},
   ): Promise<Selection> {
     const everyone = await this.list();
     const usable = (e: EmployeeView) => ["available", "working", "unverified"].includes(e.state);
     const pinned = everyone.filter((e) => e.enabled && e.pinnedRoles.includes(task.role));
+    const cannot = pinned.filter((e) => !usable(e) || options.down?.has(e.id));
+    const standingIn = pinned.length > 0 && cannot.length === pinned.length && this.settings().backup;
+    const allowance = Math.max(...pinned.map((e) => COST_RANK[e.cost]));
     const language = taskLanguage(task.files);
     const ranked: { e: EmployeeView; score: number; why: string }[] = [];
     const rejected: { id: string; score: number; why: string }[] = [];
 
     for (const e of everyone) {
       const no = (why: string) => rejected.push({ id: e.id, score: -1, why });
-      if (pinned.length > 0 && !pinned.includes(e)) no(`role "${task.role}" is pinned to ${pinned.map((p) => p.id).join(", ")}`);
+      const choice = `role "${task.role}" is pinned to ${pinned.map((p) => p.id).join(", ")}`;
+      if (pinned.length > 0 && !pinned.includes(e) && !standingIn) no(choice);
+      else if (standingIn && !pinned.includes(e) && COST_RANK[e.cost] > allowance) no(`${choice}, and this one ${allowance === 0 ? "would send the work online" : "uses a paid plan"}`);
+      else if (options.down?.has(e.id)) no("could not work on this task");
       else if (options.exclude?.has(e.id)) no("already failed this task");
       else if (!usable(e)) no(e.detail || e.state);
       else if (e.roles.length > 0 && !e.roles.includes(task.role)) no(`not assigned the ${task.role} role`);
@@ -303,11 +315,16 @@ export class EmployeeRegistry {
     }
     ranked.sort((a, b) => b.score - a.score || a.e.priority - b.e.priority || a.e.id.localeCompare(b.e.id));
     const best = ranked[0];
+    const chosen = cannot[0];
+    const standIn = best && standingIn && chosen
+      ? `${chosen.modelId} ${chosen.state === "rate_limited" ? "has reached its usage limit" : "cannot work right now"}, so ${best.e.modelId} stands in.`
+      : null;
     return {
       employee: best?.e ?? null,
       reason: best
-        ? `${best.e.label} selected for ${task.role} work: ${best.why}.`
+        ? `${standIn ? `${standIn} ` : ""}${best.e.label} selected for ${task.role} work: ${best.why}.`
         : `Nobody can take this ${task.role} task. ${rejected.filter((r) => !/Turned off|MCP/.test(r.why)).map((r) => `${r.id}: ${r.why}`).join(" ")}`,
+      standIn,
       ranked: [...ranked.map((r) => ({ id: r.e.id, score: r.score, why: r.why })), ...rejected],
     };
   }
