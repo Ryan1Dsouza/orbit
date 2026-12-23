@@ -1,3 +1,4 @@
+import type { OnLive } from "./liveFeed.js";
 import { z } from "zod";
 import { classifyFailure, isProviderFailure, type FailureKind } from "./failures.js";
 import { correction } from "./planPrompt.js";
@@ -22,6 +23,8 @@ export interface ModelRequest {
   temperature?: number;
   /** Asks providers that support it to constrain the reply to this JSON schema. */
   jsonSchema?: unknown;
+  /** Hears what the model writes while it writes it, where the provider can stream. */
+  onLive?: OnLive;
   /** Set for workers only: where a CLI employee may run. */
   workspace?: { runId: string; taskId: string; projectRoot: string; worktreeId: string; worktreePath: string };
 }
@@ -30,6 +33,19 @@ export interface ModelRequest {
 export type ModelCall = (req: ModelRequest) => Promise<{ text: string; /** The model the server says answered. */ model?: string }>;
 
 export const routeId = (r: ModelRoute) => `${r.provider}/${r.modelId}`;
+
+export interface BrainAsk<T> {
+  system: string;
+  user: string;
+  schema: z.ZodType;
+  signal: AbortSignal;
+  maxOutputTokens?: number;
+  /** Chances per route, including the first. */
+  tries?: number;
+  /** Returns the accepted value, or the problems to send back. `last` is true on the final chance. */
+  check: (value: unknown, last: boolean) => { value: T } | { problems: string[] };
+  onLive?: OnLive;
+}
 
 export interface BrainAttempt {
   route: string;
@@ -101,17 +117,7 @@ export class Brain {
     return m;
   }
 
-  async ask<T>(input: {
-    system: string;
-    user: string;
-    schema: z.ZodType;
-    signal: AbortSignal;
-    maxOutputTokens?: number;
-    /** Chances per route, including the first. */
-    tries?: number;
-    /** Returns the accepted value, or the problems to send back. `last` is true on the final chance. */
-    check: (value: unknown, last: boolean) => { value: T } | { problems: string[] };
-  }): Promise<BrainReply<T>> {
+  async ask<T>(input: BrainAsk<T>): Promise<BrainReply<T>> {
     const attempts: BrainAttempt[] = [];
     const now = this.options.now ?? Date.now;
     const tries = input.tries ?? 2;
@@ -127,6 +133,7 @@ export class Brain {
         if (input.signal.aborted) return { ok: false, attempts, reason: "Cancelled." };
         const asked = now();
         try {
+          input.onLive?.({ kind: "start", employeeId: id });
           const { text, model } = await this.call({
             route,
             system: input.system,
@@ -137,6 +144,7 @@ export class Brain {
             timeoutMs: route.timeoutSeconds ? Math.min(route.timeoutSeconds, MAX_ANSWER_SECONDS) * 1000 : (this.options.timeoutMs ?? MAX_ANSWER_SECONDS * 1000),
             maxOutputTokens: input.maxOutputTokens ?? 1_200,
             jsonSchema,
+            onLive: input.onLive,
           });
           const latencyMs = now() - asked;
           const m = this.measure(id);

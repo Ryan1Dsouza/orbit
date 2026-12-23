@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, unlinkSync } from "node:fs";
 import path from "node:path";
 import { z } from "zod";
-import { Brain, type BrainAttempt, type ModelCall, type ModelRoute } from "./brain.js";
+import { Brain, type BrainAsk, type BrainAttempt, type BrainReply, type ModelCall, type ModelRoute } from "./brain.js";
 import { taskLanguage, type EmployeeRegistry, type EmployeeView } from "./employees.js";
 import { classifyFailure, CutOffError, type FailureKind } from "./failures.js";
 import { checkLaunch, type LaunchCheck } from "./launchCheck.js";
@@ -28,6 +28,7 @@ import {
 import { redactSecrets } from "./redact.js";
 import type { SessionSupervisor } from "./sessions.js";
 import type { RelayStore, TeamBusMessage } from "./store.js";
+import { LiveFeed, type AgentLive } from "./liveFeed.js";
 import { EDITS_IN_PLACE } from "./antigravityWorker.js";
 import { checkFiles, describeTestFailure, editRules, parseWorkerReply, relevantFiles, replyRules, screenEdits, type WorkerReply } from "./workerReply.js";
 import {
@@ -277,6 +278,7 @@ export interface ProjectRunnerOptions {
   /** The Brain's routes, in order. The first is the primary. */
   brainRoutes: () => readonly ModelRoute[];
   onEvent?: (msg: TeamBusMessage) => void;
+  onLive?: (live: AgentLive) => void;
   workerTimeoutMs?: number;
   brainTimeoutMs?: number;
 }
@@ -290,7 +292,25 @@ export class ProjectRunner {
   private readonly live = new Map<string, LiveRun>();
   private brain: { key: string; value: Brain } | null = null;
 
-  constructor(private readonly o: ProjectRunnerOptions) {}
+  private readonly feed: LiveFeed;
+
+  constructor(private readonly o: ProjectRunnerOptions) {
+    this.feed = new LiveFeed((live) => this.o.onLive?.(live));
+  }
+
+  liveNow(runId: string): AgentLive[] {
+    return this.feed.snapshot(runId);
+  }
+
+  /** Asks the Brain and shows the planner at work meanwhile. */
+  private async askBrain<T>(s: ProjectRunState, title: string, input: BrainAsk<T>): Promise<BrainReply<T>> {
+    const live = this.feed.open(s.runId, { key: "plan", role: "planner", title });
+    try {
+      return await this.getBrain().ask<T>({ ...input, onLive: live.onLive });
+    } finally {
+      live.done();
+    }
+  }
 
   getBrain(): Brain {
     const routes = this.o.brainRoutes();
@@ -631,7 +651,7 @@ export class ProjectRunner {
 
   /** Decides how much division a goal deserves before anyone divides it. */
   private async sizeGoal(s: ProjectRunState, signal: AbortSignal): Promise<{ tasks: number }> {
-    const reply = await this.getBrain().ask<{ tasks: number }>({
+    const reply = await this.askBrain<{ tasks: number }>(s, "Working out the size", {
       ...sizePrompt(this.goalContext(s)), schema: PlanSizeSchema, signal, maxOutputTokens: SIZE_TOKENS,
       check: (v) => {
         const p = PlanSizeSchema.safeParse(v);
@@ -653,7 +673,7 @@ export class ProjectRunner {
     const { system, user } = planPrompt(await this.planInput(s, size.tasks));
 
     let notes: string[] = [];
-    const reply = await this.getBrain().ask<ProjectPlan>({
+    const reply = await this.askBrain<ProjectPlan>(s, "Writing the plan", {
       system, user, schema: PlanDraftSchema, signal: live.controller.signal, maxOutputTokens: PLAN_TOKENS, tries: PLAN_TRIES,
       check: (value, last) => {
         const r = validatePlan(value, { ...env, settleOverlaps: last, maxTasks: size.tasks });
@@ -805,7 +825,7 @@ export class ProjectRunner {
 
   private async reopenFor(s: ProjectRunState, requirement: string, signal: AbortSignal): Promise<void> {
     const known = new Set(s.plan!.tasks.map((t) => t.id));
-    const reply = await this.getBrain().ask<string[]>({
+    const reply = await this.askBrain<string[]>(s, "Finding what must change", {
       system: "You are the project manager. Decide which tasks must change to satisfy a new requirement. Include every task that implements, displays or tests it. Answer with JSON.",
       user: `NEW REQUIREMENT: ${requirement}\n\nTASKS:\n${s.plan!.tasks.map((t) => `- ${t.id}: ${t.title}. ${t.description} Files: ${t.files.join(", ")}`).join("\n")}`,
       schema: z.object({ taskIds: z.array(z.string()) }), signal, maxOutputTokens: 300,
@@ -913,11 +933,12 @@ export class ProjectRunner {
       const context = this.workerPrompt(s, task, worker, failedHere.size > 0);
       this.say(s, "TASK_STARTED", worker.id, "brain", task.id, `Attempt ${n} at "${task.title}".`);
       this.o.registry.begin(worker.id, task.id);
+      const live = this.feed.open(s.runId, { key: task.id, role: task.role, title: task.title, employeeId: worker.id });
       let text: string;
       let cutOff = false;
       try {
         text = (await this.o.call({
-          route: worker, system: context.system, user: context.user, signal: controller.signal,
+          route: worker, system: context.system, user: context.user, signal: controller.signal, onLive: live.onLive,
           timeoutMs: this.o.workerTimeoutMs ?? 240_000, maxOutputTokens: replyTokens(worker),
           // The same prompt at the same temperature tends to repeat the same mistake.
           temperature: Math.min(0.8, Math.round((0.2 + repairs * 0.2) * 10) / 10),
@@ -950,6 +971,7 @@ export class ProjectRunner {
         continue;
         }
       } finally {
+        live.done();
         signal.removeEventListener("abort", onStop);
       }
       // A paused or replaced worker may still answer late. Its answer must not count.
@@ -1207,7 +1229,7 @@ ${inPlace ? editRules : replyRules(task.files)}`;
         continue;
       }
       const shape = z.object({ approve: z.boolean(), reason: z.string(), items: PlanDraftSchema.shape.contracts.element.shape.items });
-      const verdict = await this.getBrain().ask<z.infer<typeof shape>>({
+      const verdict = await this.askBrain<z.infer<typeof shape>>(s, "Deciding on a change", {
         system: "You are the project manager. An employee asks to change a shared contract. Approve only if the work is impossible or wrong without it; preferences are not a reason, because every change makes teammates redo work. If you approve, return the complete updated list of items. Answer with JSON.",
         user: `${describeContract(contract)}\n\nREQUESTED BY ${task.id}: ${c.change}`,
         schema: shape, signal, maxOutputTokens: 1_500,
@@ -1242,7 +1264,7 @@ ${inPlace ? editRules : replyRules(task.files)}`;
         continue;
       }
       const shape = z.object({ answer: z.string(), needsHuman: z.boolean() });
-      const res = await this.getBrain().ask<z.infer<typeof shape>>({
+      const res = await this.askBrain<z.infer<typeof shape>>(s, "Answering a question", {
         system: "You are the project manager answering an employee. Use the contracts, decisions and requirements. For a routine technical choice, decide it yourself. Set needsHuman to true only when the answer depends on what the user wants and nothing here settles it. Answer with JSON, in at most three sentences.",
         user: [
           `GOAL: ${s.goal}`, s.requirements.map((r) => `REQUIREMENT: ${r}`).join("\n"), s.plan!.contracts.map(describeContract).join("\n\n"),
@@ -1355,7 +1377,7 @@ ${inPlace ? editRules : replyRules(task.files)}`;
       scanWorkspaceContext(root, { maxFiles: 200, maxBytesPerFile: 12_000, maxTotalBytes: 400_000 }).files.filter((f) => !f.truncated),
       { files: tasks.flatMap(filesOf).filter((f) => /\.[cm]?js$/.test(f)), title: "", description: "" }, [], 20_000,
     );
-    const reply = await this.getBrain().ask<{ taskId: string; instruction: string }>({
+    const reply = await this.askBrain<{ taskId: string; instruction: string }>(s, "Finding the cause of a failure", {
       ...repairPrompt({ contracts: s.plan!.contracts, tasks: tasks.map((t) => ({ id: t.id, files: filesOf(t) })), code: code.text, failure: failure + history }),
       schema: RepairSchema, signal, maxOutputTokens: REPAIR_TOKENS,
       check: (v) => {
@@ -1379,9 +1401,10 @@ ${inPlace ? editRules : replyRules(task.files)}`;
     const reviewer = pick.employee;
     const diff = getWorktreeDiff({ ...s.integration!, baseHeadSha: s.baseHeadSha! }).diffText;
     this.say(s, "REVIEW_REQUESTED", "brain", reviewer.id, null, "Review the combined change.");
+    const live = this.feed.open(s.runId, { key: "review", role: "reviewer", title: "Reviewing the change", employeeId: reviewer.id });
     try {
       const { text } = await this.o.call({
-        route: reviewer, signal, timeoutMs: this.o.workerTimeoutMs ?? 240_000, maxOutputTokens: 700,
+        route: reviewer, signal, onLive: live.onLive, timeoutMs: this.o.workerTimeoutMs ?? 240_000, maxOutputTokens: 700,
         system: "You review a teammate's finished change. Start with `VERDICT: APPROVED` or `VERDICT: CHANGES_REQUESTED`. Then list at most five concrete defects with file names: contract mismatches, broken behavior, missing requirements, unsafe input handling. Do not praise or restate the code.",
         user: [`GOAL: ${s.goal}`, ...s.requirements.map((r) => `REQUIREMENT: ${r}`), s.plan!.contracts.map(describeContract).join("\n\n"), `TESTS: passed`, clip(diff, Math.min(30_000, ((reviewer.contextTokens ?? 24_000) - 3_000) * 3))].join("\n\n"),
       });
@@ -1390,6 +1413,8 @@ ${inPlace ? editRules : replyRules(task.files)}`;
       this.say(s, "REVIEW_COMPLETED", reviewer.id, "user", null, s.review.text, { verdict: s.review.verdict });
     } catch (err) {
       if (!signal.aborted) this.say(s, "REVIEW_SKIPPED", "relay", "user", null, `The review failed: ${message(err)}`);
+    } finally {
+      live.done();
     }
   }
 

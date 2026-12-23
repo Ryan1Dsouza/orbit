@@ -16,7 +16,9 @@ function stageOf(m: ProjectMessage): Stage {
 }
 
 /** Read-only live view of the recorded run messages. It follows new lines until the reader scrolls up. */
-export function LiveTerminal({ messages, activity, waiting }: { messages: readonly ProjectMessage[]; activity: string | null; waiting: string | null }) {
+export function LiveTerminal({ messages, activity, waiting, nameOf, roleOf }: {
+  /** Names people know, such as "Planner", for the ids in the record. */
+  nameOf: (id: string) => string; roleOf: (taskId: string | null) => string | null; messages: readonly ProjectMessage[]; activity: string | null; waiting: string | null }) {
   const box = useRef<HTMLDivElement>(null);
   const [follow, setFollow] = useState(true);
   useEffect(() => {
@@ -27,7 +29,7 @@ export function LiveTerminal({ messages, activity, waiting }: { messages: readon
     <div className="live-term">
       <div className="live-term-head">
         <span className={`dot ${waiting ? "dot-amber" : activity ? "dot-green" : ""}`} />
-        <strong>Live activity</strong>
+        <strong>Team messages</strong>
         <span>{waiting ? "waiting for you" : activity ? "working" : "idle"}</span>
         {!follow && <button type="button" onClick={() => setFollow(true)}>Jump to latest</button>}
       </div>
@@ -37,11 +39,12 @@ export function LiveTerminal({ messages, activity, waiting }: { messages: readon
       }}>
         {messages.slice(-200).map((m) => {
           const stage = stageOf(m);
+          const agent = (id: string) => (["brain", "relay", "user", "team"].includes(id) ? nameOf(id) : roleOf(m.taskId) ?? (stage === "review" ? "Reviewer" : nameOf(id)));
           return (
             <div key={m.seq} className="live-term-line">
               <time>{new Date(m.createdAt).toLocaleTimeString([], { hour12: false })}</time>
               <b className={`lt-${stage}`}>{LABEL[stage]}</b>
-              <span><em>{m.sender}{m.taskId && m.taskId !== m.sender ? ` [${m.taskId}]` : ""}</em> {words(m.type)}: {m.body.replace(/\s+/g, " ").slice(0, 260)}</span>
+              <span><em>{agent(m.sender)} to {agent(m.recipient)}</em> <span className="sr-only">{words(m.type)}:</span> {m.body.replace(/\s+/g, " ").slice(0, 260)}</span>
             </div>
           );
         })}

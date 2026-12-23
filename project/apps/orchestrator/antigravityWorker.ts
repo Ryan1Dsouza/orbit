@@ -34,6 +34,7 @@ export async function runAntigravity(acp: AcpDispatcher, store: RelayStore, req:
       worktreeId: req.workspace?.worktreeId, worktreePath: req.workspace?.worktreePath ?? empty!,
       role: req.workspace ? "builder" : "reviewer", modelId: req.route.modelId, prompt: `${req.system}\n\n${req.user}`,
       title: `Antigravity: ${req.workspace?.taskId ?? "review"}`, timeoutMs: req.timeoutMs, editFiles: Boolean(req.workspace),
+      onUpdate: (ev) => req.onLive?.(ev.type === "chunk" ? { kind: "text", text: ev.text } : ev.type === "file" ? { kind: "file", path: ev.path!, content: ev.text } : { kind: "action", text: ev.text }),
     });
     if (req.signal.aborted) throw new Error("Run cancelled by user.");
     if (res.status === "timed_out") throw new Error("Antigravity timed out.");

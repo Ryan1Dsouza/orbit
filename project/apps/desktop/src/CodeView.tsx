@@ -31,7 +31,7 @@ export function parseDiff(diff: string): CodeFile[] {
 }
 
 const TOKEN = /(\/\/.*$|\/\*.*?\*\/|<!--.*?-->)|("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`)|\b(import|export|from|const|let|var|function|return|if|else|for|while|of|in|new|class|async|await|try|catch|throw|switch|case|default|break|continue|null|true|false|typeof|undefined)\b|\b(\d+(?:\.\d+)?)\b/g;
-function paint(text: string): ReactNode {
+export function paint(text: string): ReactNode {
   const out: ReactNode[] = [];
   let at = 0;
   for (const m of text.matchAll(TOKEN)) {

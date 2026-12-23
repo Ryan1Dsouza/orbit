@@ -33,7 +33,7 @@ export interface AcpRunRequest {
   editFiles?: boolean;
   /** Test seam ONLY — production uses probed `agy` binary with fixed argv ["acp"]. */
   executableOverride?: { command: string; args: string[] };
-  onUpdate?: (ev: { type: "progress" | "chunk" | "permission_denied"; text: string }) => void;
+  onUpdate?: (ev: { type: "progress" | "chunk" | "permission_denied" | "file"; text: string; /** Set for "file": its path in the project. */ path?: string }) => void;
 }
 
 export interface AcpRunResult {
@@ -349,10 +349,27 @@ export class AcpClientManager {
         const params = msg.params as { update?: { sessionUpdate?: string; type?: string; content?: { text?: string } } } | undefined;
         // Reasoning and tool updates also carry text; only the answer belongs in the output.
         const kind = params?.update?.sessionUpdate ?? params?.update?.type;
-        if (kind === "tool_call") {
+        if (req.onUpdate && (kind === "tool_call" || kind === "tool_call_update")) {
           const call = params!.update as { name?: unknown; title?: unknown; args?: Record<string, unknown> };
-          const target = Object.entries(call.args ?? {}).find(([k, v]) => /file|path/i.test(k) && typeof v === "string" && v.length < 400)?.[1];
-          req.onUpdate?.({ type: "progress", text: redactSecrets([call.name ?? call.title ?? "tool", target ? path.basename(String(target)) : ""].join(" ").trim()) });
+          const args = Object.entries(call.args ?? {}).filter((a): a is [string, string] => typeof a[1] === "string");
+          const target = args.find(([k, v]) => /file|path/i.test(k) && v.length < 400 && !v.includes("\n"))?.[1];
+          const rel = target ? path.relative(wtCheck.canonical, path.resolve(wtCheck.canonical, target.replace(/^file:\/\/\/?/, ""))).replace(/\\/g, "/") : null;
+          const inside = rel && !rel.startsWith("..") && !path.isAbsolute(rel) && !rel.split("/").some((p) => p.startsWith("."));
+          if (kind === "tool_call") req.onUpdate({ type: "progress", text: redactSecrets(`${call.name ?? call.title ?? "tool"}${rel ? ` ${inside ? rel : path.basename(rel)}` : ""}`) });
+          if (inside) {
+            // A new file arrives whole with the call. After an edit, the file on disk is what counts.
+            let content = kind === "tool_call" && /write|create/i.test(String(call.name)) ? args.find(([k]) => /^(?:file_?)?(?:content|text)$/i.test(k))?.[1] : undefined;
+            if (content === undefined && kind === "tool_call_update") {
+              try {
+                const file = path.join(wtCheck.canonical, rel);
+                const real = path.relative(fs.realpathSync(wtCheck.canonical), fs.realpathSync(file));
+                if (!real.startsWith("..") && !path.isAbsolute(real) && fs.statSync(file).size < 200_000) content = fs.readFileSync(file, "utf8");
+              } catch {
+                // Not written yet, or already gone.
+              }
+            }
+            if (content !== undefined) req.onUpdate({ type: "file", path: rel, text: content });
+          }
         }
         if (kind && kind !== "agent_message_chunk") return;
         const text = redactSecrets(String(params?.update?.content?.text ?? ""));

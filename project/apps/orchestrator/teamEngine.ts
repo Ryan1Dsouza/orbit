@@ -327,6 +327,37 @@ export function validateCustomEndpointUrl(rawUrl: string): URL {
   return parsed;
 }
 
+interface OllamaReply { done_reason?: unknown; message?: { content?: unknown }; prompt_eval_count?: unknown; eval_count?: unknown }
+
+/** Reads one JSON object per line and joins them into the reply an unstreamed call would give. */
+async function readOllamaStream(body: ReadableStream<Uint8Array>, onText: (piece: string) => void): Promise<OllamaReply> {
+  let text = "";
+  let rest = "";
+  let last: OllamaReply = {};
+  const take = (line: string) => {
+    if (!line.trim()) return;
+    const part = JSON.parse(line) as OllamaReply & { error?: unknown };
+    if (part.error) throw new Error(`Ollama: ${String(part.error)}`);
+    if (typeof part.message?.content === "string" && part.message.content) {
+      text += part.message.content;
+      onText(part.message.content);
+    }
+    last = part;
+  };
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  for (;;) {
+    const { done, value } = await reader.read();
+    rest += done ? decoder.decode() : decoder.decode(value, { stream: true });
+    const lines = rest.split("\n");
+    rest = lines.pop()!;
+    lines.forEach(take);
+    if (done) break;
+  }
+  take(rest);
+  return { ...last, message: { content: text } };
+}
+
 export async function callSingleTarget(options: {
   target: RoleModelTarget;
   system: string;
@@ -348,6 +379,8 @@ export async function callSingleTarget(options: {
   authorizedProviders?: ReadonlyArray<"codex" | "claude-code">;
   externalCliFixtures?: Partial<Record<"codex" | "claude-code", { command: string; args: string[]; label: string }>>;
   onChunk?: (chunk: string) => void;
+  /** Local models only: hears the reply while it is written. */
+  onText?: (piece: string) => void;
   loaderOptions?: ScopedKeyLoaderOptions;
   customEndpoint?: CustomOpenAiConfig | null;
   /** Room for the reply. The defaults suit short reviews, not whole files. */
@@ -464,7 +497,7 @@ export async function callSingleTarget(options: {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
           model: options.target.modelId,
-          stream: false,
+          stream: Boolean(options.onText),
           keep_alive: "10m",
           ...(options.target.modelId === PREFERRED_OLLAMA_MODEL ? { think: false } : {}),
           ...(options.jsonSchema ? { format: options.jsonSchema } : {}),
@@ -483,12 +516,7 @@ export async function callSingleTarget(options: {
       if (!res.ok) {
         throw new Error(`Ollama HTTP ${res.status}`);
       }
-      const data = (await res.json()) as {
-        done_reason?: unknown;
-        message?: { content?: unknown };
-        prompt_eval_count?: unknown;
-        eval_count?: unknown;
-      };
+      const data = (options.onText && res.body ? await readOllamaStream(res.body, options.onText) : await res.json()) as OllamaReply;
       const text = typeof data.message?.content === "string" ? data.message.content.trim() : "";
       if (!text) throw new Error("Ollama returned empty text.");
       if (options.maxOutputTokens && data.done_reason === "length") {

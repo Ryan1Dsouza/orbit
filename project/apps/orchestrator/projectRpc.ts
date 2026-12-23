@@ -11,6 +11,7 @@ import { cliStatus, type ExternalCliRunner } from "./externalCliRunner.js";
 import { classifyFailure } from "./failures.js";
 import { DEFAULT_OLLAMA_BASE_URL, PREFERRED_OLLAMA_MODEL, probeOllama, type FetchLike } from "./ollama.js";
 import type { OpenCodeRunner } from "./opencode.js";
+import type { AgentLive } from "./liveFeed.js";
 import { openLink } from "./openLink.js";
 import { ProjectPreviews } from "./projectPreview.js";
 import { ProjectRunner } from "./projectRun.js";
@@ -50,6 +51,7 @@ export interface ProjectServicesOptions {
   ollamaBaseUrl?: string;
   loaderOptions?: ScopedKeyLoaderOptions;
   onEvent: (msg: TeamBusMessage) => void;
+  onLive?: (live: AgentLive) => void;
 }
 
 /** Two tiny coding tasks with tests the model never sees. */
@@ -100,8 +102,20 @@ export function createProjectServices(o: ProjectServicesOptions) {
     return agySeen.status;
   };
 
-  const call: ModelCall = (req) =>
-    req.route.provider === "antigravity" ? runAntigravity(o.acp, o.store, req) : callSingleTarget({
+  const call: ModelCall = async (req) => {
+    if (req.route.provider === "antigravity") return runAntigravity(o.acp, o.store, req);
+    let heard = false;
+    const onText = req.onLive && ((text: string) => {
+      heard = true;
+      req.onLive!({ kind: "text", text });
+    });
+    const reply = await callModel(req, onText);
+    // Providers that cannot stream are shown once they have answered.
+    if (onText && !heard) onText(reply.text);
+    return reply;
+  };
+  const callModel = (req: Parameters<ModelCall>[0], onText?: (text: string) => void) =>
+    callSingleTarget({
       target: RouteSchema.parse({ provider: req.route.provider, modelId: req.route.modelId }),
       system: req.system,
       user: req.user,
@@ -118,6 +132,8 @@ export function createProjectServices(o: ProjectServicesOptions) {
       temperature: req.temperature,
       contextTokens: OLLAMA_CONTEXT,
       jsonSchema: req.jsonSchema,
+      onText,
+      onChunk: onText,
       authorizedProviders: paidAllowed(),
       ...(req.workspace ? { ...req.workspace, role: "builder" as const } : {}),
     });
@@ -158,7 +174,7 @@ export function createProjectServices(o: ProjectServicesOptions) {
 
   const registry = new EmployeeRegistry(o.store, probe);
   const runner = new ProjectRunner({
-    store: o.store, registry, supervisor: o.orchestrator.getSupervisor(), call, brainRoutes, onEvent: o.onEvent,
+    store: o.store, registry, supervisor: o.orchestrator.getSupervisor(), call, brainRoutes, onEvent: o.onEvent, onLive: o.onLive,
   });
 
   const listCustomModels = async (): Promise<string[]> => {
@@ -304,6 +320,7 @@ export function createProjectServices(o: ProjectServicesOptions) {
       const q = run.extend({ contractId: str, items: z.unknown(), reason: z.string().max(600).default("") }).parse(p);
       return runner.changeContract(q.runId, q.contractId, q.items, q.reason);
     },
+    "project.live": (p) => ({ agents: runner.liveNow(run.parse(p).runId) }),
     "project.diff": (p) => ({ diff: runner.diff(run.parse(p).runId) }),
     // Runs only code the user has already approved and merged.
     "project.open": async (p) => {

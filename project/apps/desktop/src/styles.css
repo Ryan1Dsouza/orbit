@@ -2382,3 +2382,23 @@ details.drawer-section[open] > * + * { margin-top: 10px; }
 .connect-help > strong { display: block; margin-top: 10px; }
 .connect-help ol { margin: 4px 0 0; padding-left: 18px; display: grid; gap: 6px; }
 .connect-help code { display: block; margin: 6px 0; padding: 8px 10px; border-radius: 6px; background: var(--accent-soft); font-family: var(--mono); font-size: 11.5px; white-space: normal; overflow-wrap: anywhere; }
+
+/* One panel for each agent, side by side while there is room. */
+.agents { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 12px; }
+.agent { display: grid; grid-template-rows: auto 1fr auto; min-width: 0; overflow: hidden; border: 1px solid var(--hairline-strong); border-radius: var(--radius-md); background: var(--surface); }
+.agent.is-working { border-color: var(--accent); }
+.agent > header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; padding: 12px 14px; }
+.agent > header strong { font-size: 15px; font-weight: 650; }
+.agent-model { font-size: 12.5px; color: var(--text-secondary); }
+.agent-status { flex-basis: 100%; overflow: hidden; font-size: 13px; color: var(--text-secondary); text-overflow: ellipsis; white-space: nowrap; }
+.is-working .agent-status { color: var(--accent); font-weight: 600; }
+.agent-body { max-height: 260px; overflow: auto; padding: 4px 14px 14px; scrollbar-width: thin; font-size: 14px; line-height: 1.55; }
+.agent-body:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.agent-body p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.agent-body ol { margin: 0; padding-left: 20px; }
+.agent-body li { padding: 5px 0; }
+.agent-body.is-code { height: 260px; padding: 8px 0 14px; background: #1d211e; color: #e4e7e0; color-scheme: dark; font: 12px/1.65 var(--mono); font-variant-ligatures: none; tab-size: 2; }
+.agent-body.is-code .code-line i { width: 42px; padding-right: 12px; }
+.agent-idle { color: var(--text-muted); }
+.agent-says { margin: 0; padding: 10px 14px; border-top: 1px solid var(--hairline); font-size: 13px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

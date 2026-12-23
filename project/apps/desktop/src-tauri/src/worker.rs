@@ -788,6 +788,7 @@ impl WorkerManager {
             | "project.list"
             | "project.get"
             | "project.diff"
+            | "project.live"
             | "project.pause"
             | "project.cancel"
             | "project.answer"

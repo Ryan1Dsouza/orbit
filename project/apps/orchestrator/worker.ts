@@ -280,6 +280,7 @@ export function createWorkerHandler(options: WorkerHandlerOptions = {}) {
           method: "team_event",
           params: { type: "project_message", runId: msg.runId, timestamp: msg.createdAt, projectMessage: msg },
         } as unknown as JsonRpcNotification),
+      onLive: (live) => options.onNotification?.({ jsonrpc: "2.0", method: "team_event", params: live } as unknown as JsonRpcNotification),
     }));
 
   const ollamaRunner =

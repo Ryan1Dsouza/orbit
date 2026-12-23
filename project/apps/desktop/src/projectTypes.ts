@@ -71,6 +71,22 @@ export interface ProjectMessage {
   createdAt: string;
 }
 
+/** What one agent is doing now. Not saved: the run's messages are the record. */
+export interface AgentLive {
+  type: "agent_live";
+  runId: string;
+  key: string;
+  role: string;
+  title: string;
+  employeeId: string | null;
+  working: boolean;
+  steps: string[];
+  file: { path: string; content: string } | null;
+  says: string;
+  actions: string[];
+  updatedAt: string;
+}
+
 export interface Employee {
   id: string;
   label: string;

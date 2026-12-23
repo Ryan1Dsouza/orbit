@@ -1,12 +1,13 @@
 import { listen } from "@tauri-apps/api/event";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { AgentPanels, roleName } from "./AgentPanels";
 import { CodeView } from "./CodeView";
 import { LiveTerminal } from "./LiveTerminal";
 import { OfflinePlan } from "./OfflinePlan";
 import { PlanReady } from "./PlanReady";
 import {
   errorText, words,
-  type Employee, type PlanTask, type ProjectMessage, type ProjectPlan, type ProjectRun, type RunStatus, type TaskState, type WorkerCall,
+  type AgentLive, type Employee, type PlanTask, type ProjectMessage, type ProjectPlan, type ProjectRun, type RunStatus, type TaskState, type WorkerCall,
 } from "./projectTypes";
 
 const TASK_BADGE: Record<TaskState["status"], [string, string]> = {
@@ -50,6 +51,7 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
   const [requirement, setRequirement] = useState("");
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [diff, setDiff] = useState("");
+  const [agents, setAgents] = useState<Record<string, AgentLive>>({});
   const [opened, setOpened] = useState<string | null>(null);
   const [picked, setPicked] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -78,11 +80,15 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
     setMessages([]);
     setDraft(null);
     setDiff("");
+    setAgents({});
+    if (runId) call<{ agents: AgentLive[] }>("project.live", { runId }).then((r) => {
+      if (current.current === runId) setAgents((now) => ({ ...Object.fromEntries(r.agents.map((a) => [a.key, a])), ...now }));
+    }).catch(() => { });
     setOpened(null);
     setPicked(null);
     setError(null);
     void refresh();
-  }, [runId, refresh]);
+  }, [runId, refresh, call]);
   useEffect(() => {
     call<{ runs: { runId: string; goal: string; status: RunStatus }[] }>("project.list", { projectRoot }).then((r) => setRuns(r.runs)).catch(() => setRuns([]));
   }, [runId, run?.status, projectRoot, call]);
@@ -93,6 +99,11 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
     let gone = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
     listen<{ type: string; runId: string }>("relay://team-event", (ev) => {
+      if (ev.payload?.type === "agent_live" && ev.payload.runId === runId) {
+        const a = ev.payload as AgentLive;
+        setAgents((now) => ({ ...now, [a.key]: a }));
+        return;
+      }
       if (ev.payload?.type !== "project_message" || ev.payload.runId !== runId || timer) return;
       timer = setTimeout(() => {
         timer = null;
@@ -196,7 +207,9 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
       <ol className="run-stages" aria-label="Progress">
         {STAGES.map((name, i) => <li key={name} className={i < stage ? "is-done" : i === stage ? "is-now" : ""} aria-current={i === stage ? "step" : undefined}>{name}</li>)}
       </ol>
-      <div className="run-crew">
+      {Object.keys(agents).length > 0
+        ? <AgentPanels agents={Object.values(agents)} order={run.plan?.tasks.map((t) => t.id) ?? []} modelName={(id) => modelOf(id)?.name ?? ""} />
+        : <div className="run-crew">
         {crew.map((c) => (
           <div key={c.job} className={c.active ? "is-active" : ""}>
             <span className="crew-job">{c.job}</span>
@@ -204,7 +217,7 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
             {c.active && <span className="crew-doing">{c.doing}</span>}
           </div>
         ))}
-      </div>
+      </div>}
 
       {proposing && plan && <PlanReady plan={plan} edited={draft !== null} degraded={run.planSource === "degraded"} busy={busy} modelName={(id) => modelOf(id)?.name ?? "Relay picks the model"} onApprove={approve} onDetails={() => board.current?.scrollIntoView({ block: "start" })} />}
       {(!proposing || run.planSource === "degraded") && <div className={`notice ${RUN_NOTICE[run.status] ?? ""}`} role="status">
@@ -212,7 +225,14 @@ export function ProjectRunPanel(props: { call: WorkerCall; projectRoot: string; 
         {run.planSource === "degraded" && <div><strong>This is not a real plan.</strong> {run.planNotes[0]}</div>}
       </div>}
       {error && <div className="notice notice-err" role="alert">{error}</div>}
-      <LiveTerminal messages={messages} activity={isWorking(run.status) ? crew.filter((c) => c.active).map((c) => `${c.models.map((m) => m.name).join(", ") || "Relay"}: ${c.doing.toLowerCase()}`).join("; ") || "Relay: checking the work" : null} waiting={waiting} />
+      <LiveTerminal nameOf={(who) => {
+        if (who === "brain") return "Planner";
+        if (who === "relay") return "Relay";
+        if (who === "user") return "You";
+        if (who === "team") return "everyone";
+        const theirs = plan?.tasks.filter((t) => run.tasks[t.id]?.employeeId === who) ?? [];
+        return run.review?.employeeId === who || !theirs.length ? modelOf(who)?.name ?? who : `${[...new Set(theirs.map((t) => roleName(t.role)))].join(" and ")}`;
+      }} roleOf={(taskId) => { const t = plan?.tasks.find((x) => x.id === taskId); return t ? roleName(t.role) : null; }} messages={messages} activity={isWorking(run.status) ? crew.filter((c) => c.active).map((c) => `${c.models.map((m) => m.name).join(", ") || "Relay"}: ${c.doing.toLowerCase()}`).join("; ") || "Relay: checking the work" : null} waiting={waiting} />
 
       {open.map((q) => (
         <form key={q.id} className="notice notice-warn" onSubmit={(e) => {
